@@ -1088,6 +1088,16 @@ fn build_runtime(
             );
             RuntimeError::from(error)
         })?;
+        let irq_affinity = choose_serial_irq_affinity(primary_cpu, |affinity| {
+            ax_hal::irq::set_affinity(irq_id, affinity)
+        })
+        .map_err(|error| {
+            warn!(
+                "failed to choose serial IRQ affinity for {}: {error:?}",
+                shared.info.name
+            );
+            RuntimeError::from(error)
+        })?;
         let callback_bridge = bridge.clone();
         let callback_stats = stats.clone();
         let mut callback_rx = RuntimeIrqPublisher {
@@ -1114,7 +1124,7 @@ fn build_runtime(
                 callback_bridge.notify();
                 ax_hal::irq::IrqReturn::Handled
             }),
-            primary_cpu,
+            irq_affinity,
         );
         let handle = ax_hal::irq::request_irq(irq_id, request).map_err(|error| {
             warn!(
@@ -1152,15 +1162,46 @@ fn build_runtime(
     Ok(SerialRuntimeHandle { shared })
 }
 
+/// Selects the target set the serial IRQ requests from its controller.
+///
+/// The maintenance worker is pinned to `owner_cpu` because it owns the UART
+/// registers and the log mailbox for that port. A controller with per-CPU
+/// contexts (for example one of several PLICs) may not cover that CPU at all,
+/// in which case a `Fixed` request would fail the whole runtime and leave the
+/// console polling. `Any` lets the controller route the line to one of the
+/// CPUs it actually has contexts for; the IRQ doorbell still wakes the fixed
+/// worker, including from another CPU.
+///
+/// A controller error other than `InvalidCpu` is not turned into a fallback:
+/// some controllers only accept an affinity write once the action exists (an
+/// MSI vector route, for example), so the request keeps the fixed affinity and
+/// reports the real error itself instead of failing before registration.
+fn choose_serial_irq_affinity(
+    owner_cpu: usize,
+    mut set_affinity: impl FnMut(ax_hal::irq::IrqAffinity) -> Result<(), ax_hal::irq::IrqError>,
+) -> Result<ax_hal::irq::IrqAffinity, ax_hal::irq::IrqError> {
+    let fixed = ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(owner_cpu));
+    match set_affinity(fixed) {
+        Ok(()) => Ok(fixed),
+        Err(ax_hal::irq::IrqError::InvalidCpu) => {
+            set_affinity(ax_hal::irq::IrqAffinity::Any)?;
+            warn!(
+                "serial IRQ controller has no endpoint for CPU {owner_cpu}; using its own target \
+                 set"
+            );
+            Ok(ax_hal::irq::IrqAffinity::Any)
+        }
+        Err(_) => Ok(fixed),
+    }
+}
+
 fn serial_irq_request(
     request: ax_hal::irq::IrqRequest,
-    primary_cpu: usize,
+    affinity: ax_hal::irq::IrqAffinity,
 ) -> ax_hal::irq::IrqRequest {
     request
         .share_mode(ax_hal::irq::ShareMode::Shared)
-        .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
-            primary_cpu,
-        )))
+        .affinity(affinity)
         .auto_enable(ax_hal::irq::AutoEnable::No)
 }
 
@@ -1662,7 +1703,7 @@ mod tests {
     fn serial_irq_stays_disabled_until_the_worker_starts_the_port() {
         let request = serial_irq_request(
             ax_hal::irq::IrqRequest::new(|_| ax_hal::irq::IrqReturn::Handled),
-            0,
+            ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(0)),
         );
 
         assert_eq!(
@@ -1789,5 +1830,88 @@ mod tests {
                 .is_some_and(|record| record.record.bytes().ends_with(b"IPI delivery failed\r\n"))
         );
         assert!(reader.take(OWNER).is_none());
+    }
+
+    #[test]
+    fn fixed_serial_affinity_is_kept_when_the_controller_accepts_it() {
+        let mut seen = Vec::new();
+        let result = choose_serial_irq_affinity(2, |affinity| {
+            seen.push(affinity);
+            Ok(())
+        });
+
+        assert_eq!(
+            result,
+            Ok(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2)))
+        );
+        assert_eq!(
+            seen,
+            vec![ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2))]
+        );
+    }
+
+    #[test]
+    fn serial_affinity_falls_back_to_the_controller_targets_only_for_invalid_cpu() {
+        let mut seen = Vec::new();
+        let result = choose_serial_irq_affinity(2, |affinity| {
+            let first = seen.is_empty();
+            seen.push(affinity);
+            if first {
+                Err(ax_hal::irq::IrqError::InvalidCpu)
+            } else {
+                Ok(())
+            }
+        });
+
+        assert_eq!(result, Ok(ax_hal::irq::IrqAffinity::Any));
+        assert_eq!(
+            seen,
+            vec![
+                ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2)),
+                ax_hal::irq::IrqAffinity::Any,
+            ]
+        );
+    }
+
+    #[test]
+    fn serial_affinity_keeps_the_fixed_request_when_the_precheck_cannot_decide() {
+        let mut seen = Vec::new();
+        let result = choose_serial_irq_affinity(2, |affinity| {
+            seen.push(affinity);
+            Err(ax_hal::irq::IrqError::Controller)
+        });
+
+        // The controller may only accept affinity once the action exists. Do
+        // not fail the runtime before registration and do not widen the target
+        // set for an error that is not `InvalidCpu`.
+        assert_eq!(
+            result,
+            Ok(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2)))
+        );
+        assert_eq!(
+            seen,
+            vec![ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2))]
+        );
+    }
+
+    #[test]
+    fn serial_affinity_fails_when_the_controller_rejects_its_own_targets() {
+        let mut seen = Vec::new();
+        let result = choose_serial_irq_affinity(2, |affinity| {
+            seen.push(affinity);
+            Err(match affinity {
+                ax_hal::irq::IrqAffinity::Fixed(_) => ax_hal::irq::IrqError::InvalidCpu,
+                ax_hal::irq::IrqAffinity::Any => ax_hal::irq::IrqError::Unsupported,
+            })
+        });
+
+        assert_eq!(result, Err(ax_hal::irq::IrqError::Unsupported));
+        assert_eq!(
+            seen,
+            vec![
+                ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(2)),
+                ax_hal::irq::IrqAffinity::Any,
+            ]
+        );
     }
 }
