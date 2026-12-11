@@ -39,6 +39,24 @@ const LOONGARCH_RESERVED_RAM_RANGES: &[RawRange] = &[
     (0, 0x1000_0000),
 ];
 
+fn clip_ranges_to_ram(
+    ranges: &[RawRange],
+    ram: &[core::ops::Range<usize>],
+) -> Vec<RawRange, MAX_BOOT_REGIONS> {
+    let mut clipped: Vec<RawRange, MAX_BOOT_REGIONS> = Vec::new();
+    for &(start, size) in ranges {
+        let end = start.saturating_add(size);
+        for ram_range in ram {
+            let overlap_start = start.max(ram_range.start);
+            let overlap_end = end.min(ram_range.end);
+            if overlap_start < overlap_end {
+                push_non_overlapping(&mut clipped, (overlap_start, overlap_end - overlap_start));
+            }
+        }
+    }
+    clipped
+}
+
 struct MemIfImpl;
 
 fn push_non_overlapping<const N: usize>(list: &mut Vec<RawRange, N>, range: RawRange) {
@@ -136,7 +154,7 @@ impl MemIf for MemIfImpl {
 
     fn reserved_phys_ram_ranges() -> &'static [RawRange] {
         RESERVED_LIST.call_once(|| {
-            let mut list = Vec::new();
+            let mut list: Vec<RawRange, MAX_BOOT_REGIONS> = Vec::new();
             for r in somehal::mem::memory_map() {
                 if matches!(
                     r.memory_type,
@@ -149,6 +167,22 @@ impl MemIf for MemIfImpl {
                     push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
                 }
             }
+            // The memory map also carries reservations for device windows and
+            // firmware objects that are not RAM. This list is the RAM-only
+            // projection consumed by the allocator and the normal direct map,
+            // so clip it against the authoritative boot RAM ranges (the EFI
+            // memory map when UEFI booted the kernel, `/memory` otherwise).
+            // Non-RAM reservations stay owned by their original firmware node
+            // instead of being mapped as cacheable RAM.
+            let ram = someboot::mem::boot_ram_ranges().unwrap_or_else(|error| {
+                panic!("failed to obtain the authoritative boot RAM ranges: {error:?}")
+            });
+            assert!(
+                !ram.is_empty(),
+                "authoritative boot RAM ranges are empty; refusing to treat every reservation as \
+                 RAM"
+            );
+            list = clip_ranges_to_ram(&list, &ram);
             #[cfg(target_arch = "x86_64")]
             for &range in X86_RESERVED_RAM_RANGES {
                 push_non_overlapping(&mut list, range);
@@ -224,7 +258,22 @@ impl MemIf for MemIfImpl {
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
             let kernel = VirtAddrRange::try_from(source.kernel())
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
-            VirtualAddressSpaceLayout::try_new(user, kernel)
+            // The same planned layout that built the boot table names the
+            // critical leaves the runtime takeover must preserve.
+            let boot_image = someboot::mem::boot_layout()
+                .map(|layout| VirtAddrRange::try_from(layout.image.virt_range()))
+                .transpose()
+                .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
+            let boot_cpu_area = someboot::mem::boot_layout()
+                .map(|layout| VirtAddrRange::try_from(layout.cpu_area.virt_range()))
+                .transpose()
+                .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
+            VirtualAddressSpaceLayout::try_new_with_boot_windows(
+                user,
+                kernel,
+                boot_image,
+                boot_cpu_area,
+            )
         })
     }
 

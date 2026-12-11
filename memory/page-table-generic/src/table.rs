@@ -910,6 +910,41 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         Ok(())
     }
 
+    /// Copies leaves that are still absent after the destination tables exist.
+    ///
+    /// Unlike [`Self::clone_missing_root_entries_from`], this walk descends
+    /// into a root entry that the destination already populated and copies
+    /// source leaves missing below it. Critical boot mappings that share a
+    /// root entry with a rebuilt direct-map range therefore survive the
+    /// takeover instead of depending on the destination entry being empty.
+    ///
+    /// Leaf mappings keep referring to the same physical memory. Existing
+    /// destination leaves are never replaced, so the rebuilt mapping keeps its
+    /// flags and physical frame.
+    pub fn copy_missing_leaves_from(
+        &mut self,
+        other: &PageTableRef<T, A>,
+        start_vaddr: VirtAddr,
+        size: usize,
+    ) -> PagingResult {
+        let Some(entries) = Self::root_entry_range(start_vaddr, size)? else {
+            return Ok(());
+        };
+
+        let root_level = Frame::<T, A>::PT_LEVEL;
+        let mut changed = false;
+        for index in entries {
+            changed |= self
+                .inner
+                .root
+                .copy_missing_leaves_from(&other.root, index, root_level)?;
+        }
+        if changed {
+            T::flush(None);
+        }
+        Ok(())
+    }
+
     /// Shares root page-table entries from another page table.
     ///
     /// Mappings below the shared root entries remain owned by the source and

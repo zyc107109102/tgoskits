@@ -69,9 +69,8 @@ pub fn new_user_aspace(base: VirtAddr, size: usize) -> MmResult<AddrSpace> {
 
 /// Creates a new address space for kernel itself.
 pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
-    let kernel = ax_hal::mem::virtual_address_space()
-        .map_err(|_| MmError::Unsupported)?
-        .kernel();
+    let virtual_layout = ax_hal::mem::virtual_address_space().map_err(|_| MmError::Unsupported)?;
+    let kernel = virtual_layout.kernel();
     let base = kernel.start;
     let size = kernel.size();
     // SAFETY: the architecture boot code installed this root before entering
@@ -96,13 +95,40 @@ pub fn new_kernel_aspace() -> MmResult<AddrSpace> {
             aspace.map_boot_linear(vaddr, start, size, reg_flag_to_map_flag(r.flags))?;
         }
     }
-    aspace
-        .page_table_mut()
-        .clone_missing_root_entries_from(&boot_page_table, base, size)
-        .map_err(|err| match err {
-            PagingError::NoMemory => MmError::NoMemory,
-            _ => MmError::BadState("failed to clone boot page-table entries"),
-        })?;
+    // The CPU area is rebuilt from the RAM regions above, not copied as a
+    // boot-only leaf. Verify that its planned final window really landed in
+    // this address space before relying on it for every CPU-local access.
+    if let Some(cpu_area) = virtual_layout.boot_cpu_area()
+        && !aspace.contains_range(cpu_area.start, cpu_area.size())
+    {
+        return Err(MmError::BadState(
+            "the planned CPU area is outside the kernel address space",
+        ));
+    }
+    {
+        let table = aspace.page_table_mut();
+        table
+            .clone_missing_root_entries_from(&boot_page_table, base, size)
+            .map_err(|err| match err {
+                PagingError::NoMemory => MmError::NoMemory,
+                _ => MmError::BadState("failed to clone boot page-table entries"),
+            })?;
+        // A critical boot mapping can share a root entry with a direct-map
+        // range this address space has just rebuilt. Preserve the planned
+        // kernel-image leaf explicitly instead of relying on the
+        // root-entry-only clone. The CPU area is deliberately not copied: it
+        // is part of the direct-mapped RAM rebuilt by the loop above, and
+        // installing extra leaves behind the tracked memory set would make
+        // them invisible to the kernel virtual allocator.
+        for window in [virtual_layout.boot_image()].into_iter().flatten() {
+            table
+                .copy_missing_leaves_from(&boot_page_table, window.start, window.size())
+                .map_err(|err| match err {
+                    PagingError::NoMemory => MmError::NoMemory,
+                    _ => MmError::BadState("failed to preserve boot page-table leaves"),
+                })?;
+        }
+    }
     if ax_hal::mem::user_aspace_needs_kernel_mappings() {
         // x86_64 and RISC-V process roots borrow the kernel half once. Keep
         // every top-level directory stable so later vmap/ioremap mutations are

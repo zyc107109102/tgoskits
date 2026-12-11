@@ -771,6 +771,66 @@ where
         }
         Ok(())
     }
+
+    /// Copies source leaves that are absent below an already populated entry.
+    ///
+    /// `clone_entry_from` stops as soon as the destination entry is non-empty,
+    /// so a boot-only mapping that shares a parent table with a mapping rebuilt
+    /// by the new address space would be lost. This walk descends into tables
+    /// present on both sides and installs only the missing leaves.
+    pub(crate) fn copy_missing_leaves_from(
+        &mut self,
+        source: &Self,
+        index: usize,
+        level: usize,
+    ) -> PagingResult<bool> {
+        if index >= self.len() || index >= source.len() {
+            return Err(PagingError::hierarchy_error(
+                "Entry index exceeds page-table frame size",
+            ));
+        }
+
+        let source_entry = source.as_slice()[index];
+        if source_entry.unused() {
+            return Ok(false);
+        }
+        if level == 1 || source_entry.huge(true) {
+            if !self.as_slice()[index].unused() {
+                return Ok(false);
+            }
+            self.as_slice_mut()[index] = source_entry;
+            return Ok(true);
+        }
+        if !source_entry.present() {
+            return Err(PagingError::hierarchy_error(
+                "Non-present intermediate entry is not a leaf",
+            ));
+        }
+
+        let target_entry = self.as_slice()[index];
+        if target_entry.unused() {
+            return self.clone_entry_from(source, index, level);
+        }
+        if !target_entry.present() || target_entry.huge(true) {
+            return Ok(false);
+        }
+
+        let source_child = Self::from_paddr(source_entry.paddr(true), source.allocator.clone());
+        let mut target_child = Self::from_paddr(target_entry.paddr(true), self.allocator.clone());
+        target_child.copy_missing_leaves_children_from(&source_child, level - 1)
+    }
+
+    fn copy_missing_leaves_children_from(
+        &mut self,
+        source: &Self,
+        level: usize,
+    ) -> PagingResult<bool> {
+        let mut changed = false;
+        for index in 0..source.len() {
+            changed |= self.copy_missing_leaves_from(source, index, level)?;
+        }
+        Ok(changed)
+    }
 }
 
 const fn cal_index_bits<T: TableMeta>() -> usize {
