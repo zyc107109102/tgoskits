@@ -1640,6 +1640,7 @@ dependencies = [
  "ax-memory-addr",
  "ax-percpu",
  "ax-plat",
+ "ax-sync",
  "axklib",
  "cpu-local",
  "heapless",
