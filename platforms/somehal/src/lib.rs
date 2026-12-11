@@ -20,11 +20,15 @@ pub mod cache;
 pub(crate) mod common;
 pub mod console;
 pub mod cpu;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod cpu_endpoints;
 mod driver;
 mod host_initramfs;
 pub mod irq;
 mod irq_routing;
 pub mod platform;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod plic_control;
 pub mod power;
 pub mod setup;
 
@@ -213,7 +217,12 @@ fn secondary_entry() {
 
     someboot::set_kernel_page_table_paddr(meta.primary_table_paddr);
     arch::Plat::secondary_init();
-    irq::init_secondary_boot_irqs(meta.cpu_idx);
+    irq::init_secondary_boot_irqs(meta.cpu_idx).unwrap_or_else(|error| {
+        panic!(
+            "secondary CPU {} failed to initialize boot IRQs: {error:?}",
+            meta.cpu_idx
+        )
+    });
 
     unsafe extern "C" {
         fn __somehal_secondary(meta: &crate::smp::PerCpuMeta);

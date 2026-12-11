@@ -94,15 +94,23 @@ pub fn resolve_acpi_route(
         return Err(rdif_intc::IrqError::Controller);
     }
 
-    // Root domains have one registered owner per kind. Select that owner
-    // before borrowing so unrelated controller activity cannot return Busy.
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::LoongArchPchPic)
-        .ok_or(rdif_intc::IrqError::Unsupported)?;
+    // Find the controller instance that owns this route before programming
+    // hardware. More than one match is an ambiguity, not a reason to pick the
+    // first registered domain.
+    let mut selected = None;
+    for domain in crate::irq::domains_by_kind(crate::irq::IrqDomainKind::LoongArchPchPic) {
+        let intc = crate::irq::intc_by_domain(domain.id)?;
+        let intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
+        if intc.supports_acpi_gsi(route) && selected.replace(domain.id).is_some() {
+            return Err(rdif_intc::IrqError::Controller);
+        }
+    }
+    let Some(domain) = selected else {
+        return Err(rdif_intc::IrqError::Unsupported);
+    };
+
     let intc = crate::irq::intc_by_domain(domain)?;
     let mut intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
-    if !intc.supports_acpi_gsi(route) {
-        return Err(rdif_intc::IrqError::Unsupported);
-    }
     let translation = intc.translate_acpi(route)?;
     intc.configure_acpi(&translation, route)?;
     Ok(translation.id)
@@ -154,7 +162,7 @@ fn probe_pch_pic_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let config = pch_pic_config(&mmio, base_vector, 0, input_count)
         .map_err(|error| OnProbeError::other(format!("invalid PCH-PIC config: {error}")))?;
 
-    register_pch_pic(dev, mmio, config)
+    register_pch_pic(dev, mmio, config, None)
 }
 
 fn probe_pch_pic_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
@@ -191,7 +199,14 @@ fn register_acpi_pch_pic(dev: PlatformDevice, info: AcpiPchPic) -> Result<(), On
     ));
     let config = pch_pic_config(&mmio, 0, info.id, input_count)
         .map_err(|error| OnProbeError::other(format!("invalid ACPI PCH-PIC config: {error}")))?;
-    register_pch_pic(dev, mmio, config)
+    register_pch_pic(
+        dev,
+        mmio,
+        config,
+        Some(crate::irq::IrqDomainInstanceKey::FirmwareId(u32::from(
+            info.id,
+        ))),
+    )
 }
 
 fn pch_pic_config(
@@ -214,15 +229,17 @@ fn register_pch_pic(
     dev: PlatformDevice,
     mmio: MmioRaw,
     config: PchPicConfig,
+    instance: Option<crate::irq::IrqDomainInstanceKey>,
 ) -> Result<(), OnProbeError> {
     let PchPicParts {
         controller,
         cpu_interface,
     } = PchPicParts::new(mmio, config)
         .map_err(|error| OnProbeError::other(format!("failed to initialize PCH-PIC: {error}")))?;
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::LoongArchPchPic,
+        instance,
     )
     .map_err(|error| {
         OnProbeError::other(format!("failed to register PCH-PIC domain: {error:?}"))

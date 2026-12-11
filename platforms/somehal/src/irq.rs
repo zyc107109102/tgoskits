@@ -1,13 +1,13 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard, RawSpinLockUnpinnedGuard};
+use ax_sync::{RawSpinLock, RawSpinLockIrqSaveGuard};
 pub use rdif_intc;
 use rdif_intc::Intc;
 pub type ControllerIrqId = irq_framework::IrqId;
 pub use irq_framework::{
-    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqDomainId,
-    IrqError, IrqId, IrqSource, IrqTrigger,
+    AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, CpuId, HwIrq, IrqAffinity,
+    IrqDomainId, IrqError, IrqId, IrqSource, IrqTrigger,
 };
 use rdrive::{Device, DeviceId};
 
@@ -19,23 +19,11 @@ pub const CPU_LOCAL_IRQ_DOMAIN: IrqDomainId = IrqDomainId(u16::MAX);
 /// x86 local APIC interrupt domain.
 pub const X86_LAPIC_DOMAIN: IrqDomainId = IrqDomainId(1);
 
-/// x86 I/O APIC interrupt domain.
-pub const X86_IOAPIC_DOMAIN: IrqDomainId = IrqDomainId(2);
-
-/// AArch64 GIC interrupt domain.
-pub const AARCH64_GIC_DOMAIN: IrqDomainId = IrqDomainId(3);
-
-/// RISC-V PLIC interrupt domain.
-pub const RISCV_PLIC_DOMAIN: IrqDomainId = IrqDomainId(4);
-
-/// LoongArch EIOINTC interrupt domain.
-pub const LOONGARCH_EIOINTC_DOMAIN: IrqDomainId = IrqDomainId(5);
-
-/// LoongArch PCH-PIC interrupt domain.
-pub const LOONGARCH_PCH_PIC_DOMAIN: IrqDomainId = IrqDomainId(6);
-
-const DYNAMIC_IRQ_DOMAIN_BASE: u16 = 7;
-const INVALID_IRQ_DOMAIN: u16 = u16::MAX;
+/// First domain id allocated to dynamically registered controllers.
+///
+/// Ids `0` (legacy compatibility), `1` (x86 LAPIC) and `u16::MAX` (CPU-local
+/// trap causes) are fixed identities and are never allocated here.
+const FIRST_DYNAMIC_IRQ_DOMAIN: u16 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IrqDomainKind {
@@ -58,13 +46,82 @@ pub struct IrqDomain {
     pub kind: IrqDomainKind,
 }
 
+/// Stable identity that distinguishes controller instances sharing one owner
+/// and domain kind.
+///
+/// Variants must describe a real hardware or firmware identity; they are not a
+/// second IRQ naming scheme.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IrqDomainInstanceKey {
+    /// Firmware controller id within a multi-controller device.
+    FirmwareId(u32),
+    /// Controller register-window base address.
+    FirmwareAddress(u64),
+}
+
+/// Failure of a query that requires exactly one matching domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IrqDomainLookupError {
+    /// More than one registered domain matches the query.
+    Ambiguous,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct IrqDomainRecord {
+    domain: IrqDomain,
+    instance: Option<IrqDomainInstanceKey>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IrqRoute {
     parent: IrqId,
     leaf: IrqId,
 }
 
-static IRQ_DOMAINS: RawSpinLock<Vec<IrqDomain>> = RawSpinLock::new(Vec::new());
+enum BootDomainState {
+    Collecting(Vec<IrqDomainId>),
+    Ready(Vec<IrqDomain>),
+    Failed,
+}
+
+struct IrqDomainTable {
+    domains: Vec<IrqDomainRecord>,
+    next_id: u16,
+    generation: u64,
+    boot: BootDomainState,
+}
+
+impl IrqDomainTable {
+    const fn new() -> Self {
+        Self {
+            domains: Vec::new(),
+            next_id: FIRST_DYNAMIC_IRQ_DOMAIN,
+            generation: 0,
+            boot: BootDomainState::Collecting(Vec::new()),
+        }
+    }
+
+    /// Reserves the next dynamic id. Ids are never reused, so a stale
+    /// [`IrqId`] can never bind a later controller instance.
+    fn allocate_id(&mut self) -> Result<IrqDomainId, IrqError> {
+        let id = self.next_id;
+        if id == u16::MAX {
+            return Err(IrqError::NoMemory);
+        }
+        self.next_id = id + 1;
+        Ok(IrqDomainId(id))
+    }
+
+    fn record_root_for_boot(&mut self, id: IrqDomainId) {
+        if let BootDomainState::Collecting(ids) = &mut self.boot
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+    }
+}
+
+static IRQ_DOMAINS: RawSpinLock<IrqDomainTable> = RawSpinLock::new(IrqDomainTable::new());
 
 /// Global IRQ routes are resolved from hard-IRQ context.
 ///
@@ -111,10 +168,11 @@ fn withdraw_routed_parent_domain(domain: IrqDomainId) {
     word.fetch_and(!mask, Ordering::Release);
 }
 
-fn irq_domains() -> RawSpinLockUnpinnedGuard<'static, Vec<IrqDomain>> {
-    // SAFETY: callers preserve the legacy raw-lock contract and exclude local
-    // re-entry while mutating the global domain registry.
-    unsafe { IRQ_DOMAINS.lock_raw() }
+fn irq_domains() -> RawSpinLockIrqSaveGuard<'static, IrqDomainTable> {
+    // Domain registration and queries are control-plane operations. The
+    // irq-save policy lives here so no caller can reintroduce local IRQ
+    // re-entry while the table is being read or mutated.
+    IRQ_DOMAINS.lock_irqsave()
 }
 
 fn irq_routes() -> RawSpinLockIrqSaveGuard<'static, Vec<IrqRoute>> {
@@ -124,191 +182,235 @@ fn irq_routes() -> RawSpinLockIrqSaveGuard<'static, Vec<IrqRoute>> {
 /// Runs an IRQ-side operation while task-side domain lookup is excluded.
 #[cfg(axtest)]
 pub fn with_irq_domains_locked_for_test<T>(f: impl FnOnce() -> T) -> T {
-    let _guard = IRQ_DOMAINS.lock_irqsave();
+    let _guard = irq_domains();
     f()
 }
 
-static X86_IOAPIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static X86_MSI_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static AARCH64_GIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static RISCV_PLIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static LOONGARCH_EIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static LOONGARCH_PCH_PIC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-static LOONGARCH_LIOINTC_DOMAIN_SLOT: AtomicU16 = AtomicU16::new(INVALID_IRQ_DOMAIN);
-
-pub fn alloc_irq_domain(owner: DeviceId, kind: IrqDomainKind) -> Result<IrqDomainId, IrqError> {
-    register_irq_domain(owner, None, kind)
-}
-
-pub fn register_irq_domain(
+/// Registers one controller root domain.
+///
+/// The registry owns the runtime identity and returns the dynamically
+/// allocated id. Retrying the same `(owner, kind, instance)` registration
+/// returns the original id; a different instance key creates a distinct
+/// domain for the same owner and kind.
+pub fn register_root(
     owner: DeviceId,
-    preferred: Option<IrqDomainId>,
     kind: IrqDomainKind,
+    instance: Option<IrqDomainInstanceKey>,
 ) -> Result<IrqDomainId, IrqError> {
-    register_domain(owner, preferred, None, kind)
+    register_domain(owner, None, kind, instance)
 }
 
-pub fn alloc_child_irq_domain(
+/// Registers one child domain below an existing parent domain.
+pub fn register_child(
     owner: DeviceId,
     parent: IrqDomainId,
     kind: IrqDomainKind,
+    instance: Option<IrqDomainInstanceKey>,
 ) -> Result<IrqDomainId, IrqError> {
-    register_child_irq_domain(owner, None, parent, kind)
-}
-
-pub fn register_child_irq_domain(
-    owner: DeviceId,
-    preferred: Option<IrqDomainId>,
-    parent: IrqDomainId,
-    kind: IrqDomainKind,
-) -> Result<IrqDomainId, IrqError> {
-    register_domain(owner, preferred, Some(parent), kind)
+    register_domain(owner, Some(parent), kind, instance)
 }
 
 fn register_domain(
     owner: DeviceId,
-    preferred: Option<IrqDomainId>,
     parent: Option<IrqDomainId>,
     kind: IrqDomainKind,
+    instance: Option<IrqDomainInstanceKey>,
 ) -> Result<IrqDomainId, IrqError> {
-    let mut domains = irq_domains();
+    let mut table = irq_domains();
 
-    match parent {
-        Some(parent) => {
-            if domain_slot(kind).is_some() {
-                return Err(IrqError::Unsupported);
-            }
-            if !domains.iter().any(|domain| domain.id == parent) {
-                return Err(IrqError::InvalidIrq);
-            }
-            if let Some(domain) = domains.iter().find(|domain| {
-                domain.owner == owner && domain.parent == Some(parent) && domain.kind == kind
-            }) {
-                return match preferred {
-                    Some(preferred) if preferred != domain.id => Err(IrqError::Busy),
-                    _ => Ok(domain.id),
-                };
-            }
-        }
-        None => {
-            if domain_slot(kind).is_none() {
-                return Err(IrqError::Unsupported);
-            }
-            if let Some(domain) = domains.iter().find(|domain| {
-                domain.owner == owner && domain.parent.is_none() && domain.kind == kind
-            }) {
-                return match preferred {
-                    Some(preferred) if preferred != domain.id => Err(IrqError::Busy),
-                    _ => Ok(domain.id),
-                };
-            }
-
-            if domains
-                .iter()
-                .any(|domain| domain.parent.is_none() && domain.kind == kind)
-            {
-                return Err(IrqError::Unsupported);
-            }
-        }
+    if let Some(parent) = parent
+        && !table
+            .domains
+            .iter()
+            .any(|record| record.domain.id == parent)
+    {
+        return Err(IrqError::InvalidIrq);
     }
 
-    let id = match preferred {
-        Some(id) => {
-            if is_reserved_domain(id) {
-                return Err(IrqError::InvalidIrq);
-            }
-            if domains.iter().any(|domain| domain.id == id) {
-                return Err(IrqError::Busy);
-            }
-            id
-        }
-        None => next_dynamic_domain(&domains)?,
-    };
+    if let Some(record) = table.domains.iter().find(|record| {
+        record.domain.owner == owner
+            && record.domain.parent == parent
+            && record.domain.kind == kind
+            && record.instance == instance
+    }) {
+        return Ok(record.domain.id);
+    }
 
-    domains.push(IrqDomain {
+    let id = table.allocate_id()?;
+    let domain = IrqDomain {
         id,
         owner,
         parent,
         kind,
-    });
-    if let Some(slot) = domain_slot(kind) {
-        slot.store(id.0, Ordering::Release);
+    };
+    table.domains.push(IrqDomainRecord { domain, instance });
+    table.generation = table.generation.wrapping_add(1);
+    if parent.is_none() {
+        table.record_root_for_boot(id);
     }
     Ok(id)
 }
 
-fn domain_slot(kind: IrqDomainKind) -> Option<&'static AtomicU16> {
-    match kind {
-        IrqDomainKind::X86IoApic => Some(&X86_IOAPIC_DOMAIN_SLOT),
-        IrqDomainKind::X86Msi => Some(&X86_MSI_DOMAIN_SLOT),
-        IrqDomainKind::AArch64Gic => Some(&AARCH64_GIC_DOMAIN_SLOT),
-        IrqDomainKind::RiscvPlic => Some(&RISCV_PLIC_DOMAIN_SLOT),
-        IrqDomainKind::LoongArchEioIntc => Some(&LOONGARCH_EIOINTC_DOMAIN_SLOT),
-        IrqDomainKind::LoongArchPchPic => Some(&LOONGARCH_PCH_PIC_DOMAIN_SLOT),
-        IrqDomainKind::LoongArchLioIntc => Some(&LOONGARCH_LIOINTC_DOMAIN_SLOT),
-        IrqDomainKind::MsiParent | IrqDomainKind::PciMsix => None,
-    }
-}
-
-fn is_reserved_domain(id: IrqDomainId) -> bool {
-    id.0 < DYNAMIC_IRQ_DOMAIN_BASE || id.0 == u16::MAX
-}
-
-fn next_dynamic_domain(domains: &[IrqDomain]) -> Result<IrqDomainId, IrqError> {
-    for id in DYNAMIC_IRQ_DOMAIN_BASE..u16::MAX {
-        let id = IrqDomainId(id);
-        if domains.iter().all(|domain| domain.id != id) {
-            return Ok(id);
-        }
-    }
-    Err(IrqError::NoMemory)
-}
-
+/// Looks up one domain by its runtime identity.
 pub fn domain_by_id(id: IrqDomainId) -> Option<IrqDomain> {
-    IRQ_DOMAINS
-        .lock()
+    irq_domains()
+        .domains
         .iter()
-        .find(|domain| domain.id == id)
-        .copied()
+        .find(|record| record.domain.id == id)
+        .map(|record| record.domain)
 }
 
-pub fn domain_by_owner(owner: DeviceId) -> Option<IrqDomain> {
-    let domains = irq_domains();
-    domains
-        .iter()
-        .find(|domain| domain.owner == owner && domain.parent.is_none())
-        .or_else(|| domains.iter().find(|domain| domain.owner == owner))
-        .copied()
+/// Returns every domain owned by `owner`, including child domains.
+pub fn domains_by_owner(owner: DeviceId) -> Vec<IrqDomain> {
+    snapshot_domains(|record| record.domain.owner == owner)
 }
 
-pub fn domain_by_kind(kind: IrqDomainKind) -> Option<IrqDomain> {
-    domain_by_kind_fast(kind).and_then(domain_by_id)
+/// Returns every domain of `kind` in registration order.
+///
+/// The caller decides whether multiple matches are legal for its hardware.
+pub fn domains_by_kind(kind: IrqDomainKind) -> Vec<IrqDomain> {
+    snapshot_domains(|record| record.domain.kind == kind)
 }
 
-pub fn domain_by_kind_fast(kind: IrqDomainKind) -> Option<IrqDomainId> {
-    let slot = domain_slot(kind)?;
-    match slot.load(Ordering::Acquire) {
-        INVALID_IRQ_DOMAIN => None,
-        id => Some(IrqDomainId(id)),
+/// Returns the only domain of `kind`.
+///
+/// Returns `Ok(None)` when none is registered and
+/// [`IrqDomainLookupError::Ambiguous`] when more than one is registered, so
+/// callers cannot silently select an arbitrary instance.
+pub fn unique_domain(kind: IrqDomainKind) -> Result<Option<IrqDomain>, IrqDomainLookupError> {
+    let mut domains = domains_by_kind(kind).into_iter();
+    let Some(domain) = domains.next() else {
+        return Ok(None);
+    };
+    if domains.next().is_some() {
+        return Err(IrqDomainLookupError::Ambiguous);
+    }
+    Ok(Some(domain))
+}
+
+fn snapshot_domains(predicate: impl Fn(&IrqDomainRecord) -> bool) -> Vec<IrqDomain> {
+    loop {
+        // Size the snapshot outside the lock and retry if a concurrent
+        // registration changed the table while it was allocated.
+        let (generation, capacity) = {
+            let table = irq_domains();
+            (table.generation, table.domains.len())
+        };
+        let mut snapshot = Vec::with_capacity(capacity);
+        let table = irq_domains();
+        if table.generation != generation {
+            continue;
+        }
+        snapshot.extend(
+            table
+                .domains
+                .iter()
+                .filter(|record| predicate(record))
+                .map(|record| record.domain),
+        );
+        return snapshot;
     }
 }
 
+/// Tests whether `id` names a domain of `kind`.
+///
+/// This is a control-plane helper. Hard-IRQ entry paths must use the identity
+/// carried by the claimed endpoint instead of querying the registry.
 pub fn domain_is_kind(id: IrqDomainId, kind: IrqDomainKind) -> bool {
-    if domain_slot(kind).is_some() {
-        return domain_by_kind_fast(kind) == Some(id);
-    }
     domain_by_id(id).is_some_and(|domain| domain.kind == kind)
 }
 
+/// Freezes the root domains registered during boot probing.
+///
+/// Registration remains available for runtime providers; only the boot
+/// snapshot is frozen. Repeated calls after success are idempotent, while a
+/// failed validation keeps the collector in the failed state.
+pub fn finalize_boot_domains() -> Result<(), IrqError> {
+    let mut table = irq_domains();
+    match &table.boot {
+        BootDomainState::Ready(_) => return Ok(()),
+        BootDomainState::Failed => return Err(IrqError::Controller),
+        BootDomainState::Collecting(_) => {}
+    }
+
+    let BootDomainState::Collecting(ids) =
+        core::mem::replace(&mut table.boot, BootDomainState::Failed)
+    else {
+        unreachable!("boot domain collector state checked above");
+    };
+
+    let mut snapshot = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(record) = table.domains.iter().find(|record| record.domain.id == id) else {
+            return Err(IrqError::Controller);
+        };
+        if record.domain.parent.is_some() {
+            return Err(IrqError::Controller);
+        }
+        snapshot.push(record.domain);
+    }
+    table.boot = BootDomainState::Ready(snapshot);
+    Ok(())
+}
+
+/// Returns the frozen boot-time root domain snapshot.
+pub fn boot_domains() -> Result<Vec<IrqDomain>, IrqError> {
+    let table = irq_domains();
+    match &table.boot {
+        BootDomainState::Ready(domains) => Ok(domains.clone()),
+        BootDomainState::Failed | BootDomainState::Collecting(_) => Err(IrqError::Controller),
+    }
+}
+
+/// Returns the interrupt controller registered for `domain`.
+///
+/// The controller is validated against the domain identity before the handle
+/// is returned, so a stale owner mapping cannot silently operate another
+/// controller.
 pub fn intc_by_domain(domain: IrqDomainId) -> Result<Device<Intc>, IrqError> {
-    let domain = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
-    rdrive::get::<Intc>(domain.owner).map_err(|_| IrqError::Unsupported)
+    let record = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
+    let intc = rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)?;
+    {
+        let intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+        if intc.domain() != domain {
+            // The owner has a controller capability, but it is not the one this
+            // domain names. Do not fall back to another capability of the same
+            // owner; report the controller as unusable instead of a bad line.
+            return Err(IrqError::Controller);
+        }
+    }
+    Ok(intc)
+}
+
+fn with_intc_by_domain<T>(
+    domain: IrqDomainId,
+    f: impl FnOnce(&mut Intc) -> Result<T, IrqError>,
+) -> Result<T, IrqError> {
+    let record = domain_by_id(domain).ok_or(IrqError::Unsupported)?;
+    let intc = rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)?;
+    let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    if intc.domain() != domain {
+        return Err(IrqError::Controller);
+    }
+    f(&mut intc)
 }
 
 pub fn set_controller_irq_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
-    let intc = intc_by_domain(irq.domain)?;
-    let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
-    intc.set_enabled(irq.hwirq, enabled)
+    with_intc_by_domain(irq.domain, |intc| intc.set_enabled(irq, enabled))
+}
+
+/// Routes one controller-owned IRQ through its registered controller capability.
+///
+/// Controllers whose target encoding depends on platform CPU identity tables
+/// report `Unsupported` here; the platform adapter performs that routing in its
+/// architecture backend instead of downcasting inside a shared helper.
+pub fn set_controller_irq_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
+    with_intc_by_domain(irq.domain, |intc| intc.set_affinity(irq, affinity))
+}
+
+/// Validates one controller-owned IRQ without accessing registers.
+pub fn validate_controller_irq(irq: IrqId) -> Result<(), IrqError> {
+    with_intc_by_domain(irq.domain, |intc| intc.validate_irq(irq))
 }
 
 #[must_use = "dropping ActiveIrq completes the interrupt in the interrupt controller"]
@@ -321,6 +423,15 @@ impl ActiveIrq {
         resolve_irq_route(Plat::active_irq_id(&self.inner))
     }
 
+    /// Returns whether the claimed interrupt originates from a host controller
+    /// whose lines the active hypervisor backend may forward to a guest.
+    ///
+    /// The answer comes from the claim transaction itself; it never queries the
+    /// domain registry from the hard-IRQ path.
+    pub fn is_guest_forwardable(&self) -> bool {
+        Plat::active_irq_is_guest_forwardable(&self.inner)
+    }
+
     /// Acknowledges the controller state that must be cleared before an IPI
     /// handler may make its logical delivery edge reusable.
     ///
@@ -331,47 +442,50 @@ impl ActiveIrq {
         Plat::acknowledge_ipi(&mut self.inner);
     }
 
-    /// Detaches one RISC-V PLIC completion from this trap transaction.
+    /// Detaches the real RISC-V PLIC transaction from this trap acknowledgement.
     ///
-    /// The returned claim captures the PLIC context that performed the claim;
-    /// callers must eventually pass its parts to
-    /// [`complete_deferred_riscv_plic_claim`].
+    /// The returned value owns the hardware completion: it keeps the claimed
+    /// domain, source and original PLIC context, may move to another CPU, and
+    /// completes through the frozen register port when it is dropped. It is
+    /// deliberately not `Copy`, `Clone` or splittable into a bare
+    /// `(context, source)` pair, so a claim always has exactly one owner.
     #[cfg(target_arch = "riscv64")]
     pub fn defer_riscv_plic_completion(&mut self) -> Option<RiscvPlicClaim> {
-        crate::arch::take_plic_claim(&mut self.inner)
-            .map(|(context, source)| RiscvPlicClaim { context, source })
+        crate::arch::take_plic_claim(&mut self.inner).map(RiscvPlicClaim::new)
     }
 }
 
 /// A detached RISC-V PLIC claim whose completion may run on another CPU.
+///
+/// The type is opaque on purpose. Consumers can read the host IRQ identity,
+/// move the value into a pre-registered slot, or drop it to complete the
+/// original claim; they cannot rewrite the context/source identity.
 #[cfg(target_arch = "riscv64")]
-#[derive(Debug, Eq, PartialEq)]
 pub struct RiscvPlicClaim {
-    context: usize,
-    source: core::num::NonZeroU32,
+    inner: crate::arch::PlicClaimGuard,
 }
 
 #[cfg(target_arch = "riscv64")]
 impl RiscvPlicClaim {
-    /// Returns the claimed physical PLIC source.
-    pub const fn source(&self) -> u32 {
-        self.source.get()
+    pub(crate) const fn new(inner: crate::arch::PlicClaimGuard) -> Self {
+        Self { inner }
     }
 
-    /// Consumes the claim into the captured PLIC context and source.
-    pub const fn into_parts(self) -> (usize, u32) {
-        (self.context, self.source.get())
+    /// Returns the complete host IRQ identity of the claimed transaction.
+    pub fn id(&self) -> IrqId {
+        self.inner.id()
     }
-}
 
-/// Completes a detached RISC-V PLIC claim in its original context.
-#[cfg(target_arch = "riscv64")]
-pub fn complete_deferred_riscv_plic_claim(context: usize, source: u32) -> Result<(), IrqError> {
-    let source = core::num::NonZeroU32::new(source).ok_or(IrqError::InvalidIrq)?;
-    if crate::arch::complete_deferred_plic_claim(context, source) {
-        Ok(())
-    } else {
-        Err(IrqError::Controller)
+    /// Attempts the hardware completion while keeping the claim recoverable.
+    ///
+    /// On failure the original claim is returned so a fixed platform slot can
+    /// retain it for a retry. Dropping the returned claim performs one
+    /// best-effort completion through the claim's own drop path.
+    pub fn complete(self) -> Result<(), Self> {
+        match self.inner.try_complete() {
+            Ok(()) => Ok(()),
+            Err(inner) => Err(Self { inner }),
+        }
     }
 }
 
@@ -381,8 +495,11 @@ pub fn map_irq_route(parent: IrqId, leaf: IrqId) -> Result<(), IrqError> {
     }
 
     let domains = irq_domains();
-    if !domains.iter().any(|domain| domain.id == parent.domain)
-        || !domain_has_strict_ancestor(&domains, leaf.domain, parent.domain)
+    if !domains
+        .domains
+        .iter()
+        .any(|record| record.domain.id == parent.domain)
+        || !domain_has_strict_ancestor(&domains.domains, leaf.domain, parent.domain)
     {
         return Err(IrqError::InvalidIrq);
     }
@@ -405,14 +522,14 @@ pub fn map_irq_route(parent: IrqId, leaf: IrqId) -> Result<(), IrqError> {
 }
 
 fn domain_has_strict_ancestor(
-    domains: &[IrqDomain],
+    domains: &[IrqDomainRecord],
     child: IrqDomainId,
     ancestor: IrqDomainId,
 ) -> bool {
     let mut next = domains
         .iter()
-        .find(|domain| domain.id == child)
-        .and_then(|domain| domain.parent);
+        .find(|record| record.domain.id == child)
+        .and_then(|record| record.domain.parent);
     for _ in 0..domains.len() {
         let Some(id) = next else {
             return false;
@@ -422,8 +539,8 @@ fn domain_has_strict_ancestor(
         }
         next = domains
             .iter()
-            .find(|domain| domain.id == id)
-            .and_then(|domain| domain.parent);
+            .find(|record| record.domain.id == id)
+            .and_then(|record| record.domain.parent);
     }
     false
 }
@@ -475,15 +592,6 @@ pub enum IpiTarget {
     Current,
     /// Send to a specific CPU.
     Cpu(CpuId),
-}
-
-/// Hardware routing preference for a global IRQ line.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IrqAffinity {
-    /// Leave routing unchanged or platform-selected.
-    Any,
-    /// Route to one logical CPU.
-    Fixed { cpu_id: usize },
 }
 
 fn setup_irq_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
@@ -551,8 +659,8 @@ pub enum CpuBootRole {
 pub fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
     if !rdrive::is_initialized() {
         warn!("rdrive is not initialized; skip boot IRQ probe");
-        Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary);
-        return Ok(());
+        finalize_boot_domains()?;
+        return Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary);
     }
 
     finish_boot_irq_probe_stage(
@@ -563,8 +671,10 @@ pub fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
         BootIrqProbeStage::Optional("MSI"),
         rdrive::probe_pre_kernel_until(rdrive::register::ProbePriority::MSI, false),
     )?;
-    Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary);
-    Ok(())
+    // Freeze the boot topology before the CPU-local IRQ backend is started.
+    // A failed validation must not be reported as an empty successful boot.
+    finalize_boot_domains()?;
+    Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -593,8 +703,8 @@ fn finish_boot_irq_probe_stage(
     }
 }
 
-pub fn init_secondary_boot_irqs(cpu_id: usize) {
-    Plat::init_secondary_boot_irqs(cpu_id);
+pub fn init_secondary_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
+    Plat::init_secondary_boot_irqs(cpu_id)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -621,6 +731,7 @@ pub fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
     use std::sync::Mutex;
 
     use super::*;
@@ -628,76 +739,79 @@ mod tests {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn reset_domains() {
-        irq_domains().clear();
+        *irq_domains() = IrqDomainTable::new();
         irq_routes().clear();
-        for kind in [
-            IrqDomainKind::X86IoApic,
-            IrqDomainKind::X86Msi,
-            IrqDomainKind::AArch64Gic,
-            IrqDomainKind::RiscvPlic,
-            IrqDomainKind::LoongArchEioIntc,
-            IrqDomainKind::LoongArchPchPic,
-            IrqDomainKind::LoongArchLioIntc,
-        ] {
-            domain_slot(kind)
-                .unwrap()
-                .store(INVALID_IRQ_DOMAIN, Ordering::Release);
-        }
+    }
+
+    fn inject_boot_candidate(id: IrqDomainId) {
+        let mut table = irq_domains();
+        let BootDomainState::Collecting(ids) = &mut table.boot else {
+            panic!("boot domain collector is not collecting");
+        };
+        ids.push(id);
     }
 
     #[test]
-    fn alloc_irq_domain_starts_after_compat_domains_and_is_idempotent() {
+    fn register_root_allocates_dynamic_ids_and_is_idempotent() {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
         let owner = DeviceId::new();
-        let domain = alloc_irq_domain(owner, IrqDomainKind::RiscvPlic).unwrap();
+        let domain = register_root(owner, IrqDomainKind::RiscvPlic, None).unwrap();
 
-        assert_eq!(domain, IrqDomainId(7));
+        assert_eq!(domain, IrqDomainId(2));
+        assert_ne!(domain, X86_LAPIC_DOMAIN);
+        assert_ne!(domain, CPU_LOCAL_IRQ_DOMAIN);
         assert_eq!(
-            alloc_irq_domain(owner, IrqDomainKind::RiscvPlic),
+            register_root(owner, IrqDomainKind::RiscvPlic, None),
             Ok(domain)
         );
-        assert_eq!(domain_by_owner(owner).unwrap().id, domain);
-        assert_eq!(domain_by_kind(IrqDomainKind::RiscvPlic).unwrap().id, domain);
-    }
 
-    #[test]
-    fn register_irq_domain_rejects_owner_and_id_conflicts() {
-        let _guard = TEST_LOCK.lock();
-        reset_domains();
-
-        let owner_a = DeviceId::new();
-        let owner_b = DeviceId::new();
-        let preferred = IrqDomainId(42);
-
+        let other = register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None).unwrap();
+        assert_eq!(other, IrqDomainId(3));
+        assert_ne!(domain, other);
         assert_eq!(
-            register_irq_domain(owner_a, Some(preferred), IrqDomainKind::AArch64Gic),
-            Ok(preferred)
-        );
-        assert_eq!(
-            register_irq_domain(owner_a, Some(preferred), IrqDomainKind::RiscvPlic),
-            Err(IrqError::Busy)
-        );
-        assert_eq!(
-            register_irq_domain(owner_b, Some(preferred), IrqDomainKind::RiscvPlic),
-            Err(IrqError::Busy)
+            domains_by_owner(owner),
+            vec![IrqDomain {
+                id: domain,
+                owner,
+                parent: None,
+                kind: IrqDomainKind::RiscvPlic,
+            }]
         );
     }
 
     #[test]
-    fn register_irq_domain_rejects_second_controller_of_same_kind() {
+    fn registration_key_distinguishes_instances_of_the_same_owner_and_kind() {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
-        let owner_a = DeviceId::new();
-        let owner_b = DeviceId::new();
+        let owner = DeviceId::new();
+        let unnamed = register_root(owner, IrqDomainKind::LoongArchPchPic, None).unwrap();
+        let instance_a = register_root(
+            owner,
+            IrqDomainKind::LoongArchPchPic,
+            Some(IrqDomainInstanceKey::FirmwareId(1)),
+        )
+        .unwrap();
+        let instance_b = register_root(
+            owner,
+            IrqDomainKind::LoongArchPchPic,
+            Some(IrqDomainInstanceKey::FirmwareId(2)),
+        )
+        .unwrap();
 
-        alloc_irq_domain(owner_a, IrqDomainKind::AArch64Gic).unwrap();
+        assert_ne!(unnamed, instance_a);
+        assert_ne!(instance_a, instance_b);
         assert_eq!(
-            alloc_irq_domain(owner_b, IrqDomainKind::AArch64Gic),
-            Err(IrqError::Unsupported)
+            register_root(
+                owner,
+                IrqDomainKind::LoongArchPchPic,
+                Some(IrqDomainInstanceKey::FirmwareId(1)),
+            ),
+            Ok(instance_a)
         );
+        assert_eq!(domains_by_kind(IrqDomainKind::LoongArchPchPic).len(), 3);
     }
 
     #[test]
@@ -706,82 +820,145 @@ mod tests {
         reset_domains();
 
         let owner = DeviceId::new();
-        let ioapic = alloc_irq_domain(owner, IrqDomainKind::X86IoApic).unwrap();
-        let msi = alloc_irq_domain(owner, IrqDomainKind::X86Msi).unwrap();
+        let ioapic = register_root(owner, IrqDomainKind::X86IoApic, None).unwrap();
+        let msi = register_root(owner, IrqDomainKind::X86Msi, None).unwrap();
 
         assert_ne!(ioapic, msi);
         assert_eq!(
-            alloc_irq_domain(owner, IrqDomainKind::X86IoApic),
+            register_root(owner, IrqDomainKind::X86IoApic, None),
             Ok(ioapic)
         );
-        assert_eq!(alloc_irq_domain(owner, IrqDomainKind::X86Msi), Ok(msi));
+        assert_eq!(register_root(owner, IrqDomainKind::X86Msi, None), Ok(msi));
     }
 
     #[test]
-    fn register_irq_domain_rejects_reserved_preferred_ids() {
+    fn unique_domain_reports_ambiguous_instances() {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
-        for id in [
-            IrqDomainId(0),
-            X86_LAPIC_DOMAIN,
-            CPU_LOCAL_IRQ_DOMAIN,
-            X86_IOAPIC_DOMAIN,
-            AARCH64_GIC_DOMAIN,
-            RISCV_PLIC_DOMAIN,
-            LOONGARCH_EIOINTC_DOMAIN,
-            LOONGARCH_PCH_PIC_DOMAIN,
-            IrqDomainId(u16::MAX),
-        ] {
-            assert_eq!(
-                register_irq_domain(DeviceId::new(), Some(id), IrqDomainKind::X86IoApic),
-                Err(IrqError::InvalidIrq)
-            );
-        }
+        assert_eq!(unique_domain(IrqDomainKind::AArch64Gic), Ok(None));
+
+        let only = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        assert_eq!(
+            unique_domain(IrqDomainKind::AArch64Gic),
+            Ok(Some(IrqDomain {
+                id: only,
+                owner: domain_by_id(only).unwrap().owner,
+                parent: None,
+                kind: IrqDomainKind::AArch64Gic,
+            }))
+        );
+
+        register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        assert_eq!(
+            unique_domain(IrqDomainKind::AArch64Gic),
+            Err(IrqDomainLookupError::Ambiguous)
+        );
+        assert_eq!(domains_by_kind(IrqDomainKind::AArch64Gic).len(), 2);
     }
 
     #[test]
-    fn child_domains_allow_multiple_instances_of_same_kind() {
+    fn child_domains_require_a_registered_parent() {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
-        let root_owner = DeviceId::new();
-        let parent = alloc_irq_domain(root_owner, IrqDomainKind::AArch64Gic).unwrap();
-        let child_a =
-            alloc_child_irq_domain(DeviceId::new(), parent, IrqDomainKind::PciMsix).unwrap();
-        let child_b =
-            alloc_child_irq_domain(DeviceId::new(), parent, IrqDomainKind::PciMsix).unwrap();
+        let owner = DeviceId::new();
+        assert_eq!(
+            register_child(owner, IrqDomainId(42), IrqDomainKind::PciMsix, None),
+            Err(IrqError::InvalidIrq)
+        );
 
-        assert_ne!(child_a, child_b);
-        assert_eq!(domain_by_id(child_a).unwrap().parent, Some(parent));
-        assert_eq!(domain_by_id(child_b).unwrap().parent, Some(parent));
-        assert_eq!(domain_by_id(parent).unwrap().parent, None);
-    }
-
-    #[test]
-    fn child_domain_allocation_is_idempotent_for_owner_parent_and_kind() {
-        let _guard = TEST_LOCK.lock();
-        reset_domains();
-
-        let root_owner = DeviceId::new();
-        let child_owner = DeviceId::new();
-        let parent = alloc_irq_domain(root_owner, IrqDomainKind::AArch64Gic).unwrap();
-        let child = alloc_child_irq_domain(child_owner, parent, IrqDomainKind::PciMsix).unwrap();
+        let parent = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        let child = register_child(owner, parent, IrqDomainKind::PciMsix, None).unwrap();
 
         assert_eq!(
-            alloc_child_irq_domain(child_owner, parent, IrqDomainKind::PciMsix),
+            register_child(owner, parent, IrqDomainKind::PciMsix, None),
             Ok(child)
         );
+        assert_eq!(domain_by_id(parent).unwrap().parent, None);
+        assert_eq!(domain_by_id(child).unwrap().parent, Some(parent));
+        assert_eq!(domains_by_owner(owner), vec![domain_by_id(child).unwrap()]);
+    }
+
+    #[test]
+    fn child_domain_key_includes_parent_and_instance() {
+        let _guard = TEST_LOCK.lock();
+        reset_domains();
+
+        let owner = DeviceId::new();
+        let parent_a = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        let parent_b = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        let instance = Some(IrqDomainInstanceKey::FirmwareAddress(0x1000));
+
+        let child_a = register_child(owner, parent_a, IrqDomainKind::PciMsix, instance).unwrap();
+        let child_b = register_child(owner, parent_b, IrqDomainKind::PciMsix, instance).unwrap();
+        let child_c = register_child(owner, parent_a, IrqDomainKind::PciMsix, None).unwrap();
+
+        assert_ne!(child_a, child_b);
+        assert_ne!(child_a, child_c);
         assert_eq!(
-            register_child_irq_domain(
-                child_owner,
-                Some(IrqDomainId(42)),
-                parent,
-                IrqDomainKind::PciMsix
-            ),
-            Err(IrqError::Busy)
+            register_child(owner, parent_a, IrqDomainKind::PciMsix, instance),
+            Ok(child_a)
         );
-        assert_eq!(domain_by_kind(IrqDomainKind::PciMsix), None);
+    }
+
+    #[test]
+    fn dynamic_ids_are_never_reused_or_taken_from_fixed_ranges() {
+        let _guard = TEST_LOCK.lock();
+        reset_domains();
+
+        let first = register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None).unwrap();
+        assert!(first.0 >= FIRST_DYNAMIC_IRQ_DOMAIN);
+        assert!(first.0 < u16::MAX);
+
+        {
+            let mut table = irq_domains();
+            table.next_id = u16::MAX - 1;
+        }
+        let last = register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None).unwrap();
+        assert_eq!(last, IrqDomainId(u16::MAX - 1));
+        assert_eq!(
+            register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None),
+            Err(IrqError::NoMemory)
+        );
+    }
+
+    #[test]
+    fn boot_domain_collector_freezes_roots_before_irq_enable() {
+        let _guard = TEST_LOCK.lock();
+        reset_domains();
+
+        let root_a = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        let root_b = register_root(DeviceId::new(), IrqDomainKind::X86IoApic, None).unwrap();
+        register_child(DeviceId::new(), root_a, IrqDomainKind::PciMsix, None).unwrap();
+
+        assert_eq!(boot_domains(), Err(IrqError::Controller));
+        finalize_boot_domains().unwrap();
+        assert_eq!(
+            boot_domains().unwrap(),
+            vec![domain_by_id(root_a).unwrap(), domain_by_id(root_b).unwrap()]
+        );
+        finalize_boot_domains().unwrap();
+
+        let late = register_root(DeviceId::new(), IrqDomainKind::X86Msi, None).unwrap();
+        assert_eq!(
+            boot_domains().unwrap(),
+            vec![domain_by_id(root_a).unwrap(), domain_by_id(root_b).unwrap()]
+        );
+        assert_ne!(late, root_a);
+    }
+
+    #[test]
+    fn failed_boot_domain_collection_is_not_reported_as_ready() {
+        let _guard = TEST_LOCK.lock();
+        reset_domains();
+
+        register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None).unwrap();
+        inject_boot_candidate(IrqDomainId(60_000));
+
+        assert_eq!(finalize_boot_domains(), Err(IrqError::Controller));
+        assert_eq!(boot_domains(), Err(IrqError::Controller));
+        assert_eq!(finalize_boot_domains(), Err(IrqError::Controller));
     }
 
     #[test]
@@ -789,9 +966,10 @@ mod tests {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
-        let parent_domain = alloc_irq_domain(DeviceId::new(), IrqDomainKind::AArch64Gic).unwrap();
+        let parent_domain =
+            register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
         let leaf_domain =
-            alloc_child_irq_domain(DeviceId::new(), parent_domain, IrqDomainKind::PciMsix).unwrap();
+            register_child(DeviceId::new(), parent_domain, IrqDomainKind::PciMsix, None).unwrap();
         let parent_irq = IrqId::new(parent_domain, HwIrq(8192));
         let leaf_irq = IrqId::new(leaf_domain, HwIrq(0));
 
@@ -828,15 +1006,10 @@ mod tests {
         let _guard = TEST_LOCK.lock();
         reset_domains();
 
-        let gic_domain = alloc_irq_domain(DeviceId::new(), IrqDomainKind::AArch64Gic).unwrap();
-        let plic_domain = register_irq_domain(
-            DeviceId::new(),
-            Some(IrqDomainId(42)),
-            IrqDomainKind::RiscvPlic,
-        )
-        .unwrap();
+        let gic_domain = register_root(DeviceId::new(), IrqDomainKind::AArch64Gic, None).unwrap();
+        let plic_domain = register_root(DeviceId::new(), IrqDomainKind::RiscvPlic, None).unwrap();
         let leaf_domain =
-            alloc_child_irq_domain(DeviceId::new(), plic_domain, IrqDomainKind::PciMsix).unwrap();
+            register_child(DeviceId::new(), plic_domain, IrqDomainKind::PciMsix, None).unwrap();
 
         assert_eq!(
             map_irq_route(

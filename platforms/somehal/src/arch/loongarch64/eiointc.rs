@@ -90,9 +90,10 @@ fn register_eiointc(dev: PlatformDevice) -> Result<(), OnProbeError> {
         cpu_interface,
     } = EioIntcParts::new(NativeIocsr, config)
         .map_err(|error| OnProbeError::other(format!("failed to initialize EIOINTC: {error}")))?;
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::LoongArchEioIntc,
+        None,
     )
     .map_err(|error| {
         OnProbeError::other(format!("failed to register EIOINTC domain: {error:?}"))

@@ -90,14 +90,22 @@ fn probe_gic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     init_cpu_interface_map();
     let cpu_idx =
         crate::cpu::current_cpu_idx().unwrap_or_else(someboot::smp::early_current_cpu_idx);
-    init_cpu(cpu_idx);
 
-    let domain = crate::irq::alloc_irq_domain(
+    let domain = crate::irq::register_root(
         dev.descriptor.device_id(),
         crate::irq::IrqDomainKind::AArch64Gic,
+        None,
     )
     .map_err(|err| OnProbeError::other(format!("failed to register GICv3 domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, gic));
+    super::publish_domain(domain).map_err(|existing| {
+        OnProbeError::other(format!(
+            "AArch64 GIC domain is already published as {existing:?}"
+        ))
+    })?;
+    // Enable this CPU's GIC interface only after the controller identity and
+    // rdrive registration are visible.
+    init_cpu(cpu_idx);
 
     Ok(())
 }
@@ -207,8 +215,8 @@ pub fn irq_set_affinity(
     }
     let target = match affinity {
         crate::irq::IrqAffinity::Any => None,
-        crate::irq::IrqAffinity::Fixed { cpu_id } => {
-            Some(affinity_from_mpidr(super::hardware_cpu_id(cpu_id)?))
+        crate::irq::IrqAffinity::Fixed(cpu) => {
+            Some(affinity_from_mpidr(super::hardware_cpu_id(cpu.0)?))
         }
     };
     super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
