@@ -71,13 +71,24 @@ pub fn is_mmu_enabled() -> bool {
 }
 
 pub(crate) fn is_kernel_relocated() -> bool {
-    if crate::consts::VM_LOAD_ADDRESS == crate::consts::KERNEL_LOAD_ADDRESS {
-        return true;
+    #[cfg(test)]
+    {
+        // A test binary is not booted through `setup_entry()`, so it has no
+        // image reservation or relocation state. Treat it as running at the
+        // linked identity address instead of classifying a host/qemu-user text
+        // address as a relocated kernel image.
+        false
     }
+    #[cfg(not(test))]
+    {
+        if crate::consts::VM_LOAD_ADDRESS == crate::consts::KERNEL_LOAD_ADDRESS {
+            return true;
+        }
 
-    <crate::arch::Arch as crate::ArchTrait>::is_kernel_relocated_at(
-        is_kernel_relocated as *const () as usize,
-    )
+        <crate::arch::Arch as crate::ArchTrait>::is_kernel_relocated_at(
+            is_kernel_relocated as *const () as usize,
+        )
+    }
 }
 
 pub trait PageTableOp {

@@ -5,19 +5,75 @@ pub use kernutil::memory::{MemoryDescriptor, MemoryType, PageTableInfo};
 use num_align::NumAlign;
 use ranges_ext::*;
 
+pub mod layout;
 pub mod mmu;
 pub(crate) mod ram;
 pub(crate) mod region;
 
+pub use layout::{
+    ArchLayoutConstraints, BootLayout, DirectMapWindow, LayoutError, LinearMapping, plan_layout,
+};
 pub use mmu::{MemAttributes, PteConfig};
 pub use page_table_generic::*;
 
+pub use crate::fdt::FdtMemoryError;
 use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
+
+/// Capacity of the authoritative boot RAM range projection.
+pub const BOOT_RAM_RANGE_CAPACITY: usize = MEMORY_MAP_CAPACITY;
+
+/// Failure to obtain the RAM ranges boot-time allocations may use.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BootRamRangesError {
+    /// More firmware or EFI RAM ranges than the fixed list can hold.
+    Capacity,
+    /// A firmware RAM range endpoint is not representable.
+    Overflow,
+    /// The firmware device tree could not describe its RAM ranges.
+    Firmware(FdtMemoryError),
+}
+
+/// Returns the RAM ranges that boot-time allocations and mappings may use.
+///
+/// The source is the same authoritative input `early_init` consumes: the UEFI
+/// memory map when the platform booted through firmware services, where every
+/// non-MMIO descriptor is RAM, and the firmware `/memory` list otherwise.
+/// Every non-empty range is kept; a range list that cannot be represented
+/// fails instead of being truncated. The result is a projection of existing
+/// boot state, not a second RAM registry.
+pub fn boot_ram_ranges()
+-> Result<heapless::Vec<Range<usize>, BOOT_RAM_RANGE_CAPACITY>, BootRamRangesError> {
+    #[cfg(efi)]
+    if crate::efi_stub::is_uefi_available() {
+        let mut ranges: heapless::Vec<Range<usize>, BOOT_RAM_RANGE_CAPACITY> = heapless::Vec::new();
+        for desc in memory_map() {
+            // EFI describes device space as MMIO; every other descriptor is a
+            // RAM range even when firmware keeps it reserved for its own use.
+            if desc.memory_type == MemoryType::Mmio || desc.size_in_bytes == 0 {
+                continue;
+            }
+            let end = desc
+                .physical_start
+                .checked_add(desc.size_in_bytes)
+                .ok_or(BootRamRangesError::Overflow)?;
+            ranges
+                .push(desc.physical_start..end)
+                .map_err(|_| BootRamRangesError::Capacity)?;
+        }
+        return Ok(ranges);
+    }
+    // The FDT list is bounded by its own fixed capacity, which is smaller than
+    // the projection capacity, so widening it cannot fail.
+    crate::fdt::memories()
+        .map_err(BootRamRangesError::Firmware)
+        .map(|ranges| ranges.into_iter().collect())
+}
 
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
 pub const GB: usize = 1024 * MB;
-/// Alignment of the boot page-table mapping, not physical KImage ownership.
+/// Alignment of the boot page-table image mapping and of the reserved KImage
+/// extent; the image's actual bytes remain [`kimage_range`].
 pub const KIMAGE_MAP_ALIGN: usize = 2 * MB;
 
 /// Invalid platform virtual-address geometry.
@@ -88,6 +144,8 @@ pub(crate) fn configured_user_space(end: usize) -> Range<usize> {
 
 static mut VM_LOAD_OFFSET: isize = 0;
 static MEMORY_MAP: BootCell<MemoryMap> = BootCell::new(MemoryMap::new());
+/// Validated boot mappings published by the architecture page-table setup.
+static BOOT_LAYOUT: BootCell<Option<BootLayout>> = BootCell::new(None);
 
 /// Load address of the kernel start
 static mut KIMAGE_START: Option<PhysAddr> = None;
@@ -137,6 +195,28 @@ pub fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
     crate::arch::Arch::cpu_area_phys_to_virt(paddr)
 }
 
+/// Publishes the validated boot layout to the address-conversion fast paths.
+///
+/// # Safety
+///
+/// Only the boot CPU may call this, before any secondary CPU starts and before
+/// a concurrent reader observes the layout. The published layout is immutable
+/// afterwards.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "x86_64"
+))]
+pub(crate) unsafe fn publish_boot_layout(layout: BootLayout) {
+    // SAFETY: the caller owns the boot CPU and the publication ordering.
+    unsafe { BOOT_LAYOUT.update(|slot| *slot = Some(layout)) };
+}
+
+/// Returns the validated boot layout once the platform has published it.
+pub fn boot_layout() -> Option<&'static BootLayout> {
+    BOOT_LAYOUT.as_ref()
+}
+
 /// kernel image 物理地址转换为内核虚拟地址
 pub(crate) fn __kimage_va(paddr: usize) -> *mut u8 {
     (paddr as isize - vm_load_offset()) as usize as *mut u8
@@ -144,6 +224,16 @@ pub(crate) fn __kimage_va(paddr: usize) -> *mut u8 {
 
 pub(crate) fn __kimage_va_to_pa(vaddr: *const u8) -> usize {
     (vaddr as usize as isize + vm_load_offset()) as usize
+}
+
+/// Virtual interval covered by the kernel-image mapping.
+///
+/// Reverse conversion must classify by this exact interval instead of a
+/// `VA >= VM_LOAD_ADDRESS` threshold: a high RAM direct-map address may lie
+/// above the image load address without belonging to the image.
+pub fn kimage_va_range() -> core::ops::Range<usize> {
+    let range = kimage_mapping_range();
+    __kimage_va(range.start) as usize..__kimage_va(range.end) as usize
 }
 
 pub fn memory_map() -> &'static [MemoryDescriptor] {
@@ -169,6 +259,13 @@ pub fn dma_coherent_after_mapping_update() {
 /// 物理RAM实际转换为的内核虚拟地址
 pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     if mmu::is_kernel_relocated() {
+        if let Some(layout) = boot_layout() {
+            // The image and CPU-area windows take precedence over the direct
+            // map because their physical bytes are covered by both.
+            return layout
+                .phys_to_virt(paddr)
+                .map_or_else(|| __va(paddr), |vaddr| vaddr as *mut u8);
+        }
         if kimage_range().contains(&paddr) {
             __kimage_va(paddr)
         } else if cpu_area_region().contains(&paddr) {
@@ -183,8 +280,28 @@ pub fn phys_to_virt(paddr: usize) -> *mut u8 {
     }
 }
 
+/// Converts one kernel virtual address back to physical memory.
+///
+/// After relocation only the planned image, CPU-area and direct-map windows
+/// are accepted. Vmalloc, MMIO or unplanned high addresses return `None`
+/// instead of having the direct-map offset subtracted from them.
+pub fn try_virt_to_phys(vaddr: *const u8) -> Option<usize> {
+    if !mmu::is_kernel_relocated() {
+        return Some(vaddr as usize);
+    }
+    if let Some(layout) = boot_layout() {
+        return layout.virt_to_phys(vaddr as usize);
+    }
+    Some(crate::arch::Arch::virt_to_phys(vaddr))
+}
+
+/// Converts one kernel virtual address back to physical memory.
+///
+/// This is the existing infallible fast path: addresses outside every planned
+/// mapping retain the pre-MMU identity meaning. Callers that need to reject an
+/// unmapped address use [`try_virt_to_phys`].
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
-    crate::arch::Arch::virt_to_phys(vaddr)
+    try_virt_to_phys(vaddr).unwrap_or(vaddr as usize)
 }
 
 pub(crate) fn _fixmap_io(paddr: usize) -> *mut u8 {
@@ -201,7 +318,10 @@ pub(crate) fn early_init() {
     #[cfg(not(efi))]
     crate::fdt::init_memory_map();
 
-    let kernel_range = kimage_range();
+    // Reserve the extent the boot page tables actually map, not just the bytes
+    // the image occupies: the page-aligned tail belongs to the image mapping,
+    // so it must not be handed to the per-CPU allocator or another reservation.
+    let kernel_range = kimage_mapping_range();
     let result = add_memory_descriptor(MemoryDescriptor {
         physical_start: kernel_range.start,
         size_in_bytes: kernel_range.end - kernel_range.start,
@@ -268,12 +388,14 @@ pub(crate) fn kimage_range() -> core::ops::Range<usize> {
 }
 
 /// Physical range covered by the boot page-table KImage mapping.
-#[cfg(target_arch = "loongarch64")]
-pub(crate) fn kimage_mapping_range() -> core::ops::Range<usize> {
+///
+/// The extent may be larger than the actual image reservation; reverse
+/// conversion uses the same extent so a mapped page is never classified
+/// through another window.
+pub fn kimage_mapping_range() -> core::ops::Range<usize> {
     kimage_mapping_cover(&kimage_range())
 }
 
-#[cfg(any(target_arch = "loongarch64", test))]
 fn kimage_mapping_cover(range: &core::ops::Range<usize>) -> core::ops::Range<usize> {
     let size = range
         .len()

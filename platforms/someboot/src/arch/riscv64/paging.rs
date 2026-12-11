@@ -1,11 +1,13 @@
 use core::arch::asm;
 
-use num_align::NumAlign;
 use page_table_generic::MapConfig;
 
 use crate::{
     console::print_mapping,
-    mem::{__kimage_va, __va, MB, MemAttributes, PteConfig, cpu_area_phys_to_virt},
+    mem::{
+        __kimage_va, ArchLayoutConstraints, BootLayout, MemAttributes, PteConfig, page_size,
+        plan_layout,
+    },
     smp::PerCpuMeta,
 };
 
@@ -77,7 +79,35 @@ pub fn enable_mmu_secondary(cpu_boot_info_paddr: usize) -> ! {
 fn setup_page_table() -> anyhow::Result<()> {
     println!("Mapping early memory regions...");
 
-    let k_start = crate::mem::kimage_range().start;
+    let ram = crate::fdt::memories()
+        .map_err(|error| anyhow::anyhow!("invalid FDT RAM description: {error:?}"))?;
+    let image_mapping = crate::mem::kimage_mapping_range();
+    let cpu_area_region = crate::smp::cpu_area_region();
+    let constraints = ArchLayoutConstraints {
+        address_space: crate::mem::virtual_address_space()
+            .map_err(|error| anyhow::anyhow!("invalid RISC-V virtual-address layout: {error:?}"))?,
+        page_size: page_size(),
+        // The boot page table uses the Sv39 walker selected by `write_satp`.
+        va_bits: 39,
+        direct_map_virt_start: Some(super::addrspace::PAGE_OFFSET),
+        image_virt_start: crate::consts::VM_LOAD_ADDRESS,
+        cpu_area_virt_offset: None,
+    };
+    // Plan with the extent the boot table maps, so the image-vs-CPU-area
+    // overlap check covers the page-aligned tail instead of only the bytes the
+    // image occupies.
+    let layout = plan_layout(
+        &constraints,
+        &ram,
+        image_mapping.clone(),
+        cpu_area_region.clone(),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid RISC-V boot memory layout: {error}"))?;
+    // Publish before the table is installed so the conversion fast paths use
+    // the same description that built it. No secondary CPU is running yet.
+    unsafe { crate::mem::publish_boot_layout(layout.clone()) };
+
+    let k_start = layout.image.phys_range().start;
     let mut table = crate::mem::mmu::new_boot_table();
 
     let ram_pte = PteConfig {
@@ -88,7 +118,7 @@ fn setup_page_table() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    for memory in crate::fdt::memories() {
+    for memory in ram.iter().cloned() {
         let start = memory.start;
         let size = memory.len();
         if size == 0 {
@@ -106,7 +136,10 @@ fn setup_page_table() -> anyhow::Result<()> {
             flush: false,
         })?;
 
-        let high = __va(start) as usize;
+        let high = layout
+            .direct_map
+            .and_then(|map| map.phys_to_virt(start))
+            .ok_or_else(|| anyhow::anyhow!("RISC-V layout has no RAM direct map"))?;
         if high != start {
             print_mapping("Ram", high, start, size);
             table.map(&MapConfig {
@@ -121,9 +154,14 @@ fn setup_page_table() -> anyhow::Result<()> {
     }
 
     let v_start = __kimage_va(k_start) as usize;
-    let size = crate::mem::kimage_range().len().align_up(2 * MB);
+    anyhow::ensure!(
+        v_start == layout.image.virt_range().start,
+        "kernel image virtual address {v_start:#x} disagrees with the planned {:#x}",
+        layout.image.virt_range().start
+    );
+    let size = layout.image.size();
 
-    if !is_ram_alias(v_start, k_start) {
+    if !is_ram_alias(&layout, v_start, k_start) {
         print_mapping("KImage", v_start, k_start, size);
 
         table.map(&MapConfig {
@@ -136,32 +174,13 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
-    let cpu_area_region = crate::smp::cpu_area_region();
-    let cpu_area_virtual_start = cpu_area_phys_to_virt(cpu_area_region.start) as usize;
-
-    if !is_ram_alias(cpu_area_virtual_start, cpu_area_region.start) {
-        print_mapping(
-            "PerCpu",
-            cpu_area_virtual_start,
-            cpu_area_region.start,
-            cpu_area_region.len(),
-        );
-
-        table.map(&MapConfig {
-            vaddr: cpu_area_virtual_start.into(),
-            paddr: cpu_area_region.start.into(),
-            size: cpu_area_region.len(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: true,
-                mem_attr: MemAttributes::PerCpu,
-                ..Default::default()
-            },
-            allow_huge: true,
-            flush: false,
-        })?;
-    }
+    // Per-CPU data lives in RAM that is already direct-mapped above. The
+    // planner proved the reservation is inside that map; keep this check
+    // because a mismatch here would make every CPU-local access fault later.
+    anyhow::ensure!(
+        layout.cpu_area.phys_range().start == cpu_area_region.start,
+        "reserved CPU area {cpu_area_region:#x?} is not covered by the planned RAM direct map"
+    );
 
     let tb_addr = table.root_paddr();
     println!(
@@ -174,6 +193,6 @@ fn setup_page_table() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn is_ram_alias(vaddr: usize, paddr: usize) -> bool {
-    vaddr == paddr || vaddr == __va(paddr) as usize
+fn is_ram_alias(layout: &BootLayout, vaddr: usize, paddr: usize) -> bool {
+    vaddr == paddr || layout.direct_map.and_then(|map| map.phys_to_virt(paddr)) == Some(vaddr)
 }

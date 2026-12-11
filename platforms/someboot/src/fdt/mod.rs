@@ -5,7 +5,7 @@ mod memory;
 
 pub use earlycon::setup_earlycon;
 #[allow(unused)]
-pub use memory::{init_memory_map, memories};
+pub use memory::{FDT_RAM_RANGE_CAPACITY, FdtMemoryError, init_memory_map, memories};
 
 use crate::mem::phys_to_virt;
 

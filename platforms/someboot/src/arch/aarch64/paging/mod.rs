@@ -4,12 +4,15 @@ use page_table_generic::{MapConfig, PagingResult, VirtAddr};
 #[cfg(not(feature = "hv"))]
 use crate::arch::elx::set_user_table;
 use crate::{
-    arch::elx::{flush_tlb, set_kernal_table, setup_sctlr, setup_table_regs},
+    arch::{
+        addrspace::PAGE_OFFSET,
+        elx::{flush_tlb, set_kernal_table, setup_sctlr, setup_table_regs},
+    },
     console::print_mapping,
     entry::abort_boot,
     mem::{
-        __kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
-        page_size,
+        __kimage_va, __va, ArchLayoutConstraints, MemAttributes, PageTableInfo, PteConfig,
+        cpu_area_phys_to_virt, page_size, plan_layout,
     },
     smp::PerCpuMeta,
 };
@@ -68,7 +71,42 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
 fn setup_page_table() -> PagingResult {
     println!("Mapping early memory regions...");
 
-    let k_start = crate::mem::kimage_range().start;
+    let image_mapping = crate::mem::kimage_mapping_range();
+    let k_start = image_mapping.start;
+    let ram_ranges =
+        crate::fdt::memories().map_err(|_| page_table_generic::PagingError::InvalidRange {
+            details: "invalid FDT RAM description",
+        })?;
+    let constraints = ArchLayoutConstraints {
+        address_space: crate::mem::virtual_address_space().map_err(|_| {
+            page_table_generic::PagingError::InvalidRange {
+                details: "invalid AArch64 virtual-address layout",
+            }
+        })?,
+        page_size: page_size(),
+        // This port places `PAGE_OFFSET` above the 48-bit TTBR1 canonical
+        // split, so the planner validates the full kernel range instead of
+        // rejecting the platform's existing direct-map base.
+        va_bits: 64,
+        direct_map_virt_start: Some(PAGE_OFFSET),
+        image_virt_start: crate::consts::VM_LOAD_ADDRESS,
+        cpu_area_virt_offset: Some(cpu_area_phys_to_virt(0) as usize),
+    };
+    let layout = plan_layout(
+        &constraints,
+        &ram_ranges,
+        image_mapping.clone(),
+        crate::smp::cpu_area_region(),
+    )
+    .map_err(|error| {
+        println!("someboot: invalid AArch64 boot memory layout: {error}");
+        page_table_generic::PagingError::InvalidRange {
+            details: "invalid AArch64 boot memory layout",
+        }
+    })?;
+    // Publish before the table is installed so conversions use the same
+    // description that built it. No secondary CPU is running yet.
+    unsafe { crate::mem::publish_boot_layout(layout.clone()) };
 
     let mut table = crate::mem::mmu::new_boot_table();
 
@@ -80,7 +118,7 @@ fn setup_page_table() -> PagingResult {
         ..Default::default()
     };
 
-    for memory in crate::fdt::memories() {
+    for memory in ram_ranges.iter().cloned() {
         let start = memory.start;
         let size = memory.len();
         if size == 0 {
@@ -99,7 +137,7 @@ fn setup_page_table() -> PagingResult {
         })?;
     }
     let v_start = __kimage_va(k_start);
-    let size = crate::mem::kimage_range().len().align_up(2 * MB);
+    let size = image_mapping.len();
 
     print_mapping("KImage", v_start as _, k_start, size);
 
@@ -113,15 +151,21 @@ fn setup_page_table() -> PagingResult {
     })?;
 
     let cpu_area_region = crate::smp::cpu_area_region();
+    let cpu_area_virtual_start = layout.cpu_area.virt_range().start;
+    assert_eq!(
+        layout.cpu_area.phys_range().start,
+        cpu_area_region.start,
+        "reserved CPU area is not covered by the planned alias"
+    );
     print_mapping(
         "PerCpu",
-        cpu_area_phys_to_virt(cpu_area_region.start) as _,
+        cpu_area_virtual_start as _,
         cpu_area_region.start,
         cpu_area_region.len(),
     );
 
     table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
+        vaddr: VirtAddr::from_usize(cpu_area_virtual_start),
         paddr: cpu_area_region.start.into(),
         size: cpu_area_region.len(),
         pte: PteConfig {

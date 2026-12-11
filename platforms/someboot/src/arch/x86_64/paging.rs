@@ -4,9 +4,12 @@ use page_table_generic::{MapConfig, TableMeta, VirtAddr};
 use x86::msr::rdmsr;
 
 use crate::{
-    arch::addrspace::{KERNEL_BASE, PERCPU_BASE, PHYS_VIRT_OFFSET},
+    arch::addrspace::PHYS_VIRT_OFFSET,
     console::print_mapping,
-    mem::{__kimage_va, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt, page_size},
+    mem::{
+        __kimage_va, ArchLayoutConstraints, MemAttributes, PageTableInfo, PteConfig, page_size,
+        plan_layout,
+    },
 };
 
 /// Boot mapping policy over the CPU-owned native descriptor.
@@ -117,6 +120,28 @@ pub fn enable_mmu() -> ! {
 }
 
 fn setup_page_table() -> anyhow::Result<()> {
+    let ram = crate::mem::boot_ram_ranges()
+        .map_err(|error| anyhow::anyhow!("invalid x86_64 RAM description: {error:?}"))?;
+    let constraints = ArchLayoutConstraints {
+        address_space: crate::mem::virtual_address_space()
+            .map_err(|error| anyhow::anyhow!("invalid x86_64 virtual-address layout: {error:?}"))?,
+        page_size: page_size(),
+        va_bits: 48,
+        direct_map_virt_start: Some(PHYS_VIRT_OFFSET),
+        image_virt_start: crate::consts::VM_LOAD_ADDRESS,
+        cpu_area_virt_offset: None,
+    };
+    let layout = plan_layout(
+        &constraints,
+        &ram,
+        crate::mem::kimage_mapping_range(),
+        crate::smp::cpu_area_region(),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid x86_64 boot memory layout: {error}"))?;
+    // Publish before the table is installed so conversions use the same
+    // description that built it. No secondary CPU is running yet.
+    unsafe { crate::mem::publish_boot_layout(layout.clone()) };
+
     let mut table = crate::mem::mmu::new_boot_table();
 
     for region in crate::mem::memory_map() {
@@ -158,7 +183,11 @@ fn setup_page_table() -> anyhow::Result<()> {
             flush: false,
         })?;
 
-        let direct_vaddr = region.physical_start.wrapping_add(PHYS_VIRT_OFFSET);
+        let direct_vaddr = layout
+            .direct_map
+            .and_then(|map| map.phys_to_virt(region.physical_start))
+            .or_else(|| region.physical_start.checked_add(PHYS_VIRT_OFFSET))
+            .ok_or_else(|| anyhow::anyhow!("x86_64 direct-map address overflows"))?;
         print_mapping(name, direct_vaddr, region.physical_start, size);
         table.map(&MapConfig {
             vaddr: direct_vaddr.into(),
@@ -177,7 +206,11 @@ fn setup_page_table() -> anyhow::Result<()> {
         (start..end).contains(&lapic_base)
     });
     if !lapic_mapped {
-        let lapic_vaddr = lapic_base.wrapping_add(PHYS_VIRT_OFFSET);
+        let lapic_vaddr = layout
+            .direct_map
+            .and_then(|map| map.phys_to_virt(lapic_base))
+            .or_else(|| lapic_base.checked_add(PHYS_VIRT_OFFSET))
+            .ok_or_else(|| anyhow::anyhow!("x86_64 LAPIC direct-map address overflows"))?;
         print_mapping("LAPIC", lapic_base, lapic_base, page_size());
         table.map(&MapConfig {
             vaddr: lapic_base.into(),
@@ -238,14 +271,13 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
-    let kimage = crate::mem::kimage_range();
-    let kimage_size = kimage.len().align_up(2 * 1024 * 1024);
+    let kimage = crate::mem::kimage_mapping_range();
     let kimage_vaddr = __kimage_va(kimage.start);
-    print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage_size);
+    print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage.len());
     table.map(&MapConfig {
         vaddr: VirtAddr::from_usize(kimage_vaddr as usize),
         paddr: kimage.start.into(),
-        size: kimage_size,
+        size: kimage.len(),
         pte: PteConfig {
             read: true,
             writable: true,
@@ -258,28 +290,18 @@ fn setup_page_table() -> anyhow::Result<()> {
         flush: false,
     })?;
 
+    // The per-CPU area is a reserved RAM region and is therefore part of the
+    // direct map built above. Refuse to boot instead of installing a second
+    // window when that invariant stops holding.
     let cpu_area_region = crate::smp::cpu_area_region();
-    print_mapping(
-        "PerCpu",
-        cpu_area_phys_to_virt(cpu_area_region.start) as _,
-        cpu_area_region.start,
-        cpu_area_region.len(),
+    anyhow::ensure!(
+        crate::mem::memory_map().iter().any(|region| {
+            let start = region.physical_start;
+            let end = start.saturating_add(region.size_in_bytes);
+            start <= cpu_area_region.start && cpu_area_region.end <= end
+        }),
+        "reserved CPU area {cpu_area_region:#x?} is not covered by the kernel direct map"
     );
-    table.map(&MapConfig {
-        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
-        paddr: cpu_area_region.start.into(),
-        size: cpu_area_region.len(),
-        pte: PteConfig {
-            read: true,
-            writable: true,
-            executable: true,
-            global: true,
-            mem_attr: MemAttributes::PerCpu,
-            ..Default::default()
-        },
-        allow_huge: true,
-        flush: false,
-    })?;
 
     let root = table.root_paddr();
     crate::mem::mmu::set_boot_table(table);
@@ -306,12 +328,11 @@ pub fn set_table(info: PageTableInfo) {
 
 pub fn virt_to_phys(vaddr: *const u8) -> usize {
     let vaddr = vaddr as usize;
-    if crate::smp::cpu_area_virtual_region().contains(&vaddr) {
-        vaddr - PERCPU_BASE
-    } else if vaddr >= KERNEL_BASE {
+    // The published boot layout performs the direct-map conversion for its
+    // exact window. This fallback only classifies the kernel image and keeps
+    // the pre-MMU identity rule for every other address.
+    if crate::mem::kimage_va_range().contains(&vaddr) {
         crate::mem::__kimage_va_to_pa(vaddr as *const u8)
-    } else if vaddr >= PHYS_VIRT_OFFSET {
-        vaddr - PHYS_VIRT_OFFSET
     } else {
         vaddr
     }
