@@ -85,15 +85,13 @@ flowchart TD
 
 ### 1.4 架构差异
 
-固件输入、地址规范化和页表切换由架构层实现，内存描述符合并与运行时交接保持一致。下表给出影响启动内存结果的差异。
-
 固件输入、地址规范化和页表切换由架构层实现，内存描述符合并与运行时交接保持一致。early arena 的选择规则在四个架构上完全相同：`early_init()` 先把内存图按物理起点排序，再取第一个大小超过 8 MiB 的 `Free` 描述符整体作为 bump arena；不存在候选时直接 `panic!("No free memory")`。当前代码没有按架构裁剪候选区间地址上限的逻辑，x86_64 的 arena 也可能位于 4 GiB 以上；应用处理器 trampoline 通过 `reserve_arch_early_ranges()` 单独预留一页低地址 `Reserved`。下表给出其余影响启动内存结果的差异。
 
 | 架构 | 固件与 RAM 输入 | 架构早期保留 | 页表切换 | 地址处理 |
 | --- | --- | --- | --- | --- |
-| x86_64 | 主要来自 UEFI/动态平台描述 | AP trampoline 一页 `Reserved`，已被固件保留时接受现状 | 写 `CR3` 并失效本地翻译 | 重定位前恒等，之后使用 `PHYS_VIRT_OFFSET` |
-| AArch64 | UEFI 或 U-Boot 传入设备树 | 无 | 设置 EL1/EL2 translation registers、MAIR 和 TLBI | RAM 使用 `PAGE_OFFSET`，每 CPU 区有额外窗口 |
-| RISC-V 64 | OpenSBI/U-Boot 传入设备树 | 无 | 写 Sv39 `satp` 并执行 `sfence.vma` | 重定位配置下区分镜像、每 CPU 区和线性映射 |
+| x86_64 | 主要来自 UEFI/动态平台描述 | AP trampoline 一页 `Reserved`，已被固件保留时接受现状 | 写 `CR3` 并失效本地翻译 | 重定位前恒等，之后使用 `PHYS_VIRT_OFFSET`；每 CPU 区使用同一 RAM 直映 |
+| AArch64 | UEFI 或 U-Boot 传入设备树 | 无 | 设置 EL1/EL2 translation registers、MAIR 和 TLBI | RAM 使用 `PAGE_OFFSET`，每 CPU 区暂保留额外窗口，待最终高地址 RAM 映射验证后删除 |
+| RISC-V 64 | OpenSBI/U-Boot 传入设备树 | 无 | 写 Sv39 `satp` 并执行 `sfence.vma` | 每 CPU 区复用 RAM 直映；镜像保留独立最终 VA；建表前校验 Sv39/canonical 与区间冲突 |
 | LoongArch64 | UEFI 或设备树 | 无 | 写 `PGDH/PGDL`、ASID，执行 TLB 全量失效与屏障 | 先移除直接映射窗口高位；RAM 与 MMIO 使用不同窗口 |
 
 更完整的页表项、缓存属性和多 CPU 失效差异见[多架构内存实现](./architecture-support.md)。
@@ -275,24 +273,26 @@ flowchart LR
 
 ### 5.3 描述符到内核直接映射
 
-运行时映射路径由三个模块连续完成。`axplat-dyn::mem::reserved_phys_ram_ranges()` 把 `Reserved`、`KImage` 和 `PerCpuData` 汇总为保留物理 RAM；`ax-hal::mem::memory_regions()` 为它们生成非 `FREE` 的 `MemRegion`；`ax-mm::new_kernel_aspace()` 再遍历全部 `MemRegion` 并调用 `map_linear()`。
+运行时映射路径由三个模块连续完成。`axplat-dyn::mem::reserved_phys_ram_ranges()` 把 `Reserved`、`KImage`、`PerCpuData` 和启动数据汇总为保留物理 RAM，并先按权威启动 RAM（UEFI 启动时为 UEFI 内存图中的非 MMIO 区间，否则为固件 `/memory`）裁切交集；`ax-hal::mem::memory_regions()` 为它们生成非 `FREE` 的 `MemRegion`；`ax-mm::new_kernel_aspace()` 再遍历全部 `MemRegion` 并调用 `map_linear()`。
 
 ```text
 MemoryDescriptor[]
-  -> axplat-dyn: Free / reserved physical RAM / MMIO
+  -> axplat-dyn: Free / RAM-clipped reserved physical RAM / MMIO
   -> ax-hal: MemRegion + FREE/RESERVED/DEVICE/permission flags
   -> ax-mm: physical-to-virtual address + map_linear
 ```
 
-这条路径保留了“不可分配”的含义，但当前也把“保留物理 RAM”和“需要直接映射”绑定在一起。维护固件内存解析时必须先判断区间的真实性质。
+这条路径保留了“不可分配”的含义，同时把“保留物理 RAM”和“需要直接映射”分开：只有与真实 RAM 有交集的保留项才进入保留清单并建立普通内存映射。设备窗口或固件私有地址仍由原设备树节点或 MMIO 路径拥有，不会被当成可缓存 RAM。
 
 | 物理区间性质 | 分配器处理 | 合理的直接映射处理 | 当前实现 |
 | --- | --- | --- | --- |
 | 可用 RAM | 加入 Buddy | 建立普通内存直接映射 | 已实现 |
 | 内核镜像、启动页表、每 CPU 数据 | 排除 | 保留映射，并按用途设置权限/属性 | 已实现为保留区域映射 |
-| CPU 必须访问的保留 RAM | 排除 | 按实际访问属性映射 | 当前作为普通保留区域映射 |
-| 固件私有、PCI 空洞或不可访问窗口 | 排除 | 不建立普通直接映射 | 当前缺少独立表达，可能被 `Reserved` 路径映射 |
+| CPU 必须访问的保留 RAM | 排除 | 按实际访问属性映射 | 作为保留区域映射 |
+| 固件私有、PCI 空洞或不可访问窗口 | 排除 | 不建立普通直接映射 | 已按真实 RAM 交集裁切，不进入保留清单 |
 | MMIO | 排除 | 仅以设备内存属性映射需要访问的窗口 | 当前作为 `DEVICE` 区域映射，也可由 `iomap` 建立专用映射 |
+
+启动页表建立前，`someboot::mem::plan_layout()` 还会校验 RAM 区间、镜像与 CPU 区的页对齐 extent、Sv39/canonical 虚拟地址窗口、CPU 区是否位于 RAM，以及镜像和 CPU 区是否复用同一虚拟地址。规划与建表使用同一个镜像映射 extent（2 MiB 对齐尾），`KImage` 预留覆盖该 extent，因此尾部不会被分配给每 CPU 区或其他保留项。失败在写入页表或打开 MMU 之前终止启动，不回退固定别名，也不裁掉高地址 RAM。
 
 是否映射必须先于页尺寸选择。把一个不应访问的保留窗口改用 1 GiB 大页映射，只减少页表开销，并不能修正错误的区间分类。
 

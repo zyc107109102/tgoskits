@@ -50,7 +50,7 @@ x86_64 的特殊约束集中在应用处理器早期启动和本地地址转换�
 
 应用处理器 trampoline 位于 `AP_TRAMPOLINE_PADDR`（低地址 0x8000），在 32 位启动阶段用 `movl` 装载 `CR3`；该页由启动内存图单独保留，与 early arena 的位置无关。4 GiB 以上的 `Free` 描述符照常进入最终内存图。
 
-`platforms/someboot/src/arch/x86_64/mod.rs::Arch::_va()` 在内核重定位前返回恒等地址，重定位后增加 `PHYS_VIRT_OFFSET`。`cpu_area_phys_to_virt()` 使用独立的 `PERCPU_BASE`，因此每 CPU 区域不能通过普通内核镜像地址公式反推物理地址。
+`platforms/someboot/src/arch/x86_64/mod.rs::Arch::_va()` 在内核重定位前返回恒等地址，重定位后增加 `PHYS_VIRT_OFFSET`。`cpu_area_phys_to_virt()` 直接把物理地址映射到 `PHYS_VIRT_OFFSET + PA` 的内核 RAM 直映，启动页表已覆盖该区间，因此不再维护独立的 `PERCPU_BASE` 窗口和反向转换特判。启动建表会拒绝 CPU 区未落入 RAM 描述的配置。
 
 ```text
 early arena = first sorted Free region > 8 MiB (address-agnostic)

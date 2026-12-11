@@ -136,11 +136,11 @@ fn platform_name() -> &'static str {
 
 | 列表 | 容量 | 来源 |
 | --- | --- | --- |
-| `FREE_LIST` | 32 | `somehal::mem::memory_map()` 中 `MemoryType::Free` |
-| `RESERVED_LIST` | 32 | `MemoryType::Reserved \| KImage \| PerCpuData`，并附加架构相关空洞（x86 低 2 MiB、loongarch 低 256 MiB） |
-| `MMIO_LIST` | 16 | `MemoryType::Mmio`，以及 x86 固定区（IOAPIC `0xfec0_0000`、HPET `0xfed0_0000`、LAPIC `0xfee0_0000`） |
+| `RAM_LIST` | `MAX_BOOT_REGIONS`（128） | `somehal::mem::memory_map()` 中 `MemoryType::Free`，以及可回收的 initramfs 区间 |
+| `RESERVED_LIST` | `MAX_BOOT_REGIONS`（128） | `MemoryType::Reserved \| KImage \| PerCpuData \| BootData \| BootReclaimable`，再按固件 `/memory` 交集裁切，并附加架构相关空洞（x86 低 2 MiB、loongarch 低 256 MiB） |
+| `MMIO_LIST` | `MAX_BOOT_REGIONS`（128） | `MemoryType::Mmio`，以及 x86 固定区（IOAPIC `0xfec0_0000`、HPET `0xfed0_0000`、LAPIC `0xfee0_0000`） |
 
-`push_non_overlapping` 负责合并/拆分相邻或重叠的 range，确保最终列表单调不重叠。someboot 预留逐核区，somehal 在最终映射中构造逐核数据。`boot.rs` 的 `bind_current_cpu()` 从 `ax_percpu::area()` 取得逐核区并安装到 `cpu_local`。
+`push_non_overlapping` 负责合并/拆分相邻或重叠的 range，确保最终列表单调不重叠；`clip_ranges_to_ram` 只保留与固件 RAM 有交集的保留项，避免非 RAM 保留窗口进入普通内存直接映射。someboot 预留逐核区，somehal 在最终映射中构造逐核数据。`boot.rs` 的 `bind_current_cpu()` 从 `ax_percpu::area()` 取得逐核区并安装到 `cpu_local`。
 
 `phys_to_virt` / `virt_to_phys` 直接转发到 `somehal::mem`。
 
@@ -207,7 +207,7 @@ fn handle(vector) {
 }
 ```
 
-- `set_enable`、`set_affinity`：在 `ax_plat::irq::IrqAffinity` / `IpiTarget` 与 `somehal::irq` 对应枚举之间转换。
+- `set_enable`、`set_affinity`：`IrqAffinity` 与 `somehal::irq` 共用 `irq_framework` 类型，无需转换；`IpiTarget` 仍由 `axplat-dyn` 校验 CPU 在线后转发。
 - `resolve_percpu(hwirq)`：aarch64 走 `somehal::irq::aarch64_gic_irq_id_checked`；其它架构用 `CPU_LOCAL_IRQ_DOMAIN` 包装。
 - `send_ipi` / `ipi_irq`：转发 `IpiTarget` 到 `somehal::irq::send_ipi`。
 - `feature = "hv"` 时（RISC-V）：通过 `AtomicPtr<fn(usize) -> bool>` 暴露 `register_virtual_irq_injector`，让 hypervisor 注入 guest 中断。
