@@ -17,6 +17,8 @@ use crate::{BindingIrq, binding_resolver::dma_coherency_from_fdt};
 
 #[cfg(feature = "rk3588-pcie")]
 mod rk3588;
+#[cfg(feature = "win2030-pcie")]
+mod win2030;
 
 crate::model_register!(
     name: "Generic PCIe Controller Driver",

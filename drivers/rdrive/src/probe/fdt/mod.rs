@@ -236,19 +236,17 @@ impl ResetLine {
     }
 
     fn from_ref(node_name: &str, reset: &ResetRef) -> Result<Self, OnProbeError> {
-        if reset.cells != 1 {
-            return Err(OnProbeError::other(format!(
-                "[{node_name}] reset {} uses {} cells, only one-cell reset selectors are supported",
-                reset_label(reset),
-                reset.cells
-            )));
-        }
-        let selector = reset.select().ok_or_else(|| {
-            OnProbeError::other(format!(
-                "[{node_name}] reset {} has no selector",
-                reset_label(reset)
-            ))
-        })?;
+        let id = match (reset.cells, reset.specifier.as_slice()) {
+            (1, [selector]) => rdif_reset::ResetId::from(*selector),
+            (2, [bank, bit]) => rdif_reset::ResetId::from_cells(*bank, *bit),
+            _ => {
+                return Err(OnProbeError::other(format!(
+                    "[{node_name}] reset {} uses {} cells; rdrive supports one or two",
+                    reset_label(reset),
+                    reset.cells
+                )));
+            }
+        };
         let provider_id = system()
             .phandle_to_device_id(reset.phandle)
             .ok_or_else(|| {
@@ -268,7 +266,7 @@ impl ResetLine {
             node_name: node_name.to_string(),
             name: reset.name.clone(),
             device,
-            id: rdif_reset::ResetId::from(selector),
+            id,
         })
     }
 
@@ -1497,31 +1495,79 @@ impl System {
             // not abort the device's probe. A driver that truly requires a rate
             // opts into strict application via `prepare_resources`. Power domains
             // and pinctrl remain required for probe.
+            debug!(
+                "FDT probe [{}]->[{}]: assigned-clock defaults begin",
+                node.path(),
+                node_info.name
+            );
             if let Err(err) = apply_assigned_clocks(node) {
                 warn!(
                     "[{}] assigned-clocks apply failed (best-effort, continuing to probe): {err}",
                     node.name()
                 );
             }
-            let res = apply_power_domains(node)
-                .and_then(|()| apply_default_pinctrl(node))
-                .and_then(|()| {
-                    let descriptor = Descriptor {
-                        name: node_info.name,
-                        device_id: id,
-                        irq_parent,
-                        fdt_node: Some(FdtNodeIdentity::new(node_id, node.path())),
-                    };
+            debug!(
+                "FDT probe [{}]->[{}]: assigned-clock defaults complete",
+                node.path(),
+                node_info.name
+            );
+            let res = (|| {
+                debug!(
+                    "FDT probe [{}]->[{}]: power domains begin",
+                    node.path(),
+                    node_info.name
+                );
+                apply_power_domains(node)?;
+                debug!(
+                    "FDT probe [{}]->[{}]: power domains complete",
+                    node.path(),
+                    node_info.name
+                );
 
-                    (node_info.on_probe)(ProbeFdt::new(
-                        FdtInfo {
-                            node,
-                            device_id: id,
-                            phandle_2_device_id: phandle_map,
-                        },
-                        PlatformDevice::new(descriptor),
-                    ))
-                });
+                debug!(
+                    "FDT probe [{}]->[{}]: default pinctrl begin",
+                    node.path(),
+                    node_info.name
+                );
+                apply_default_pinctrl(node)?;
+                debug!(
+                    "FDT probe [{}]->[{}]: default pinctrl complete",
+                    node.path(),
+                    node_info.name
+                );
+
+                let descriptor = Descriptor {
+                    name: node_info.name,
+                    device_id: id,
+                    irq_parent,
+                    fdt_node: Some(FdtNodeIdentity::new(node_id, node.path())),
+                };
+
+                debug!(
+                    "FDT probe [{}]->[{}]: callback begin",
+                    node.path(),
+                    node_info.name
+                );
+                let result = (node_info.on_probe)(ProbeFdt::new(
+                    FdtInfo {
+                        node,
+                        device_id: id,
+                        phandle_2_device_id: phandle_map,
+                    },
+                    PlatformDevice::new(descriptor),
+                ));
+                debug!(
+                    "FDT probe [{}]->[{}]: callback returned {result:?}",
+                    node.path(),
+                    node_info.name
+                );
+                result
+            })();
+            debug!(
+                "FDT probe [{}]->[{}]: result {res:?}",
+                node.path(),
+                node_info.name
+            );
 
             if res.is_ok() {
                 self.populated_paths.lock().insert(node.path(), id);

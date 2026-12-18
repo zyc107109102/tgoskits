@@ -96,7 +96,8 @@ pub mod serial;
 #[cfg(any(
     feature = "rockchip-soc",
     feature = "rockchip-pm",
-    feature = "starfive-soc"
+    feature = "starfive-soc",
+    feature = "win2030-pcie"
 ))]
 pub mod soc;
 #[cfg(feature = "rtc")]

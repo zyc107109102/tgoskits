@@ -87,6 +87,7 @@ members = [
     "drivers/rtc/*",
     "drivers/serial/*",
     "drivers/soc/rockchip/*",
+    "drivers/soc/eswin/*",
     "drivers/soc/cv181x-clock",
     "drivers/audio/intel-hda",
     "drivers/audio/sg200x-audio",
@@ -274,6 +275,7 @@ rdif-reset = { version = "0.2", path = "drivers/interface/rdif-reset" }
 rdif-serial = { version = "0.10", path = "drivers/interface/rdif-serial" }
 rdif-vsock = { version = "0.3", path = "drivers/interface/rdif-vsock" }
 rk3588-pci = { version = "0.2", path = "drivers/pci/rk3588-pci" }
+win2030-pcie = { version = "0.1", path = "drivers/pci/win2030-pcie" }
 rockchip-npu = { version = "0.7", path = "drivers/npu/rockchip-npu" }
 rockchip-rga = { version = "0.3", path = "drivers/gpu/rockchip-rga" }
 rockchip-jpeg = { version = "0.2", path = "drivers/vpu/rockchip-jpeg" }
@@ -285,6 +287,8 @@ realtek-rtl8125 = { version = "0.3", path = "drivers/net/realtek-rtl8125" }
 motorcomm-yt6801 = { version = "0.1", path = "drivers/net/motorcomm-yt6801" }
 rockchip-pm = { version = "0.4", path = "drivers/soc/rockchip/rockchip-pm" }
 rockchip-soc = { version = "0.4", path = "drivers/soc/rockchip/rockchip-soc" }
+eic770x-pm = { version = "0.1", path = "drivers/soc/eswin/eic770x-pm" }
+eic770x-soc = { version = "0.1", path = "drivers/soc/eswin/eic770x-soc" }
 sg2002-tpu = { version = "0.4", path = "drivers/tpu/sg2002-tpu" }
 rdrive = { version = "0.25", path = "drivers/rdrive" }
 rdrive-macros = { version = "0.4", path = "drivers/rdrive-macros" }

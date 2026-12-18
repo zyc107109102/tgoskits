@@ -140,6 +140,15 @@ rk3588-pcie = [
     "rockchip-pm",
     "dep:rk3588-pci",
 ]
+win2030-pcie = [
+    "pci",
+    "dep:eic770x-pm",
+    "dep:eic770x-soc",
+    "dep:rdif-power",
+    "dep:rdif-clk",
+    "dep:rdif-reset",
+    "dep:win2030-pcie",
+]
 rockchip-soc = [
     "pinctrl",
     "dep:ax-sync",
@@ -215,6 +224,9 @@ motorcomm-yt6801 = { workspace = true, optional = true }
 rdrive.workspace = true
 rdrive-macros.workspace = true
 rk3588-pci = { workspace = true, optional = true }
+win2030-pcie = { workspace = true, optional = true }
+eic770x-pm = { workspace = true, optional = true }
+eic770x-soc = { workspace = true, optional = true }
 rockchip-npu = { workspace = true, optional = true }
 rockchip-pwm = { workspace = true, optional = true }
 rockchip-rga = { workspace = true, optional = true }
@@ -252,3 +264,13 @@ x86.workspace = true
 [[test]]
 name = "std"
 path = "tests/std.rs"
+
+[[package.metadata.clippy.configurations]]
+name = "win2030-nvme-riscv64"
+target = "riscv64gc-unknown-none-elf"
+features = ["win2030-pcie", "nvme"]
+
+[[package.metadata.clippy.configurations]]
+name = "win2030-init-riscv64"
+target = "riscv64gc-unknown-none-elf"
+features = ["win2030-pcie"]

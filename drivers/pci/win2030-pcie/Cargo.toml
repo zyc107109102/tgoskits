@@ -1,0 +1,18 @@
+[package]
+name = "win2030-pcie"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+categories = ["embedded", "hardware-support", "no-std"]
+description = "Portable Win2030 DesignWare PCIe root-complex driver"
+keywords = ["win2030", "pcie", "designware", "driver"]
+
+[dependencies]
+log = { workspace = true, default-features = false }
+mmio-api.workspace = true
+rdif-pcie.workspace = true
+thiserror.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["riscv64gc-unknown-none-elf"]

@@ -13,6 +13,16 @@ impl ResetId {
     pub const fn new(value: u64) -> Self {
         Self(value)
     }
+
+    /// Encodes a two-cell reset specifier losslessly in the opaque reset ID.
+    pub const fn from_cells(first: u32, second: u32) -> Self {
+        Self(((first as u64) << 32) | second as u64)
+    }
+
+    /// Decodes a reset ID created from two FDT cells.
+    pub const fn cells(self) -> (u32, u32) {
+        ((self.0 >> 32) as u32, self.0 as u32)
+    }
 }
 
 impl From<u32> for ResetId {
@@ -90,5 +100,10 @@ mod tests {
             reset.calls,
             alloc::vec![("assert", ResetId::new(3)), ("deassert", ResetId::new(3))]
         );
+    }
+
+    #[test]
+    fn reset_id_preserves_two_fdt_cells() {
+        assert_eq!(ResetId::from_cells(0x08, 0x04).cells(), (0x08, 0x04));
     }
 }

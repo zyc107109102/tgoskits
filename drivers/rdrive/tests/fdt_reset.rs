@@ -17,6 +17,7 @@ use rdrive::{
 };
 
 static CAPTURED_RESET: Mutex<Option<CapturedReset>> = Mutex::new(None);
+static CAPTURED_MULTI_CELL_RESET: Mutex<Option<CapturedReset>> = Mutex::new(None);
 static RESET_CALLS: Mutex<Vec<ResetCall>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
@@ -105,6 +106,21 @@ fn probe_reset_consumer(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         cells: reset.cells,
         specifier: reset.specifier,
     });
+
+    let multi_cell_reset = info
+        .find_reset_by_name("pcie-perst")?
+        .ok_or_else(|| OnProbeError::other("PCIe PERST reset not found"))?;
+    let multi_cell_line = info
+        .find_reset_line_by_name("pcie-perst")?
+        .ok_or_else(|| OnProbeError::other("PCIe PERST reset line not found"))?;
+    multi_cell_line.assert()?;
+    multi_cell_line.reset()?;
+    *CAPTURED_MULTI_CELL_RESET.lock().unwrap() = Some(CapturedReset {
+        name: multi_cell_reset.name,
+        phandle: multi_cell_reset.phandle,
+        cells: multi_cell_reset.cells,
+        specifier: multi_cell_reset.specifier,
+    });
     probe.into_platform_device().register(ResetConsumerDevice);
     Ok(())
 }
@@ -132,6 +148,7 @@ static RESET_CONSUMER_REGISTER: DriverRegister = DriverRegister {
 #[test]
 fn fdt_reset_refs_preserve_provider_phandle_names_and_specifiers() {
     *CAPTURED_RESET.lock().unwrap() = None;
+    *CAPTURED_MULTI_CELL_RESET.lock().unwrap() = None;
     RESET_CALLS.lock().unwrap().clear();
 
     let mut fdt = Fdt::new();
@@ -150,11 +167,22 @@ fn fdt_reset_refs_preserve_provider_phandle_names_and_specifiers() {
     fdt.add_node(
         root,
         node_with_props(
+            "reset-controller@3000",
+            &[
+                prop_strs("compatible", &["test,reset-provider"]),
+                prop_u32s("phandle", &[2]),
+                prop_u32s("#reset-cells", &[2]),
+            ],
+        ),
+    );
+    fdt.add_node(
+        root,
+        node_with_props(
             "device@2000",
             &[
                 prop_strs("compatible", &["test,reset-consumer"]),
-                prop_u32s("resets", &[1, 10, 1, 11]),
-                prop_strs("reset-names", &["core", "bus"]),
+                prop_u32s("resets", &[1, 10, 1, 11, 2, 8, 4]),
+                prop_strs("reset-names", &["core", "bus", "pcie-perst"]),
             ],
         ),
     );
@@ -180,19 +208,40 @@ fn fdt_reset_refs_preserve_provider_phandle_names_and_specifiers() {
         })
     );
     assert_eq!(
+        *CAPTURED_MULTI_CELL_RESET.lock().unwrap(),
+        Some(CapturedReset {
+            name: Some("pcie-perst".to_string()),
+            phandle: Phandle::from(2),
+            cells: 2,
+            specifier: vec![8, 4],
+        })
+    );
+    assert_eq!(
         *RESET_CALLS.lock().unwrap(),
         vec![
             ResetCall {
                 operation: "deassert",
-                id: 11,
+                id: 11
             },
             ResetCall {
                 operation: "assert",
-                id: 11,
+                id: 11
             },
             ResetCall {
                 operation: "deassert",
-                id: 11,
+                id: 11
+            },
+            ResetCall {
+                operation: "assert",
+                id: 0x8_0000_0004
+            },
+            ResetCall {
+                operation: "assert",
+                id: 0x8_0000_0004
+            },
+            ResetCall {
+                operation: "deassert",
+                id: 0x8_0000_0004
             },
         ]
     );

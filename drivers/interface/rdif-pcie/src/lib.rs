@@ -70,7 +70,10 @@ impl PciIommuMap {
             {
                 return Err(PciIommuMapError::RangeOverflow);
             }
-            if entry.rid_base + entry.length - 1 > u16::MAX.into() {
+            // PCI requester IDs are 16-bit, but firmware may describe the map
+            // as a wider catch-all range. `route()` can only be called with a
+            // 16-bit requester ID, so the unreachable tail needs no truncation.
+            if entry.rid_base > u16::MAX.into() {
                 return Err(PciIommuMapError::InvalidRequesterIdRange);
             }
             if entry.rid_base & !mask != 0 {
@@ -244,5 +247,27 @@ mod tests {
             }],
         );
         assert!(matches!(map, Err(PciIommuMapError::MaskedRequesterIdBase)));
+    }
+
+    #[test]
+    fn iommu_map_accepts_wide_firmware_range_for_16_bit_pci_rids() {
+        let map = PciIommuMap::new(
+            u32::MAX,
+            vec![PciIommuMapEntry {
+                rid_base: 0,
+                iommu_phandle: 0x29,
+                stream_base: 0xff0000,
+                length: 0x00ff_ffff,
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(
+            map.route(u16::MAX),
+            Ok(Some(super::PciIommuTarget {
+                iommu_phandle: 0x29,
+                stream_id: 0xff_ffff,
+            }))
+        );
     }
 }
