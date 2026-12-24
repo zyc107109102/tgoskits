@@ -5,7 +5,7 @@ use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger
 
 use crate::{
     common::PlatOp,
-    irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
+    irq::{CPU_LOCAL_IRQ_DOMAIN, CpuId, HwIrq, IrqError, IrqId, IrqSource},
 };
 
 mod eiointc;
@@ -140,9 +140,14 @@ impl PlatOp for Plat {
         if !is_loongarch_external_domain(irq.domain) {
             return Err(IrqError::InvalidIrq);
         }
+        // The EIOINTC driver routes every external vector group to CPU0
+        // (`REG_ROUTE` bytes select bit 0), and LIOINTC only exposes CPU0 as
+        // its route bit. CPU0 is therefore the controller's actual single
+        // destination, not a silently accepted arbitrary target. `Any` means
+        // "keep that fixed set"; any other CPU is reported unsupported.
         match affinity {
-            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed { cpu_id: 0 } => Ok(()),
-            crate::irq::IrqAffinity::Fixed { .. } => Err(IrqError::Unsupported),
+            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed(CpuId(0)) => Ok(()),
+            crate::irq::IrqAffinity::Fixed(_) => Err(IrqError::Unsupported),
         }
     }
 
@@ -169,7 +174,8 @@ impl PlatOp for Plat {
                 debug!("Spurious LoongArch LIOINTC interrupt");
                 return None;
             };
-            return Some(ActiveIrq::new(irq, Completion::LioIntc { irq }));
+            // LIOINTC inputs are not part of the vEIO forwarding contract.
+            return Some(ActiveIrq::new(irq, Completion::LioIntc { irq }, false));
         }
 
         match classify_cpu_irq(
@@ -184,11 +190,11 @@ impl PlatOp for Plat {
                 // afterwards can drop a newly-arrived timer edge and strand
                 // timer-based sleeps.
                 crate::timer::ack();
-                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None))
+                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None, false))
             }
             RawIrq::Ipi => {
                 let _status = ack_pending_ipi();
-                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None))
+                Some(ActiveIrq::new(cpu_local_irq(raw), Completion::None, false))
             }
             RawIrq::External => {
                 let Some(external) = eiointc::claim_irq() else {
@@ -205,7 +211,7 @@ impl PlatOp for Plat {
                 };
                 // EIOINTC claim already acknowledged this latched event. A
                 // deferred clear could discard a new event during dispatch.
-                Some(ActiveIrq::new(irq, Completion::None))
+                Some(ActiveIrq::new(irq, Completion::None, true))
             }
             RawIrq::Unknown => {
                 warn!("unrouted LoongArch CPU interrupt line {raw}");
@@ -216,6 +222,10 @@ impl PlatOp for Plat {
 
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
         active.id()
+    }
+
+    fn active_irq_is_guest_forwardable(active: &Self::ActiveIrq) -> bool {
+        active.guest_forwardable
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {
@@ -243,7 +253,9 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) {}
+    fn init_boot_irq_cpu(_cpu_idx: usize, _role: crate::irq::CpuBootRole) -> Result<(), IrqError> {
+        Ok(())
+    }
 
     fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> {
         if cpu_id >= someboot::smp::cpu_count() {
@@ -268,11 +280,16 @@ enum Completion {
 pub struct ActiveIrq {
     irq: IrqId,
     completion: Completion,
+    guest_forwardable: bool,
 }
 
 impl ActiveIrq {
-    const fn new(irq: IrqId, completion: Completion) -> Self {
-        Self { irq, completion }
+    const fn new(irq: IrqId, completion: Completion, guest_forwardable: bool) -> Self {
+        Self {
+            irq,
+            completion,
+            guest_forwardable,
+        }
     }
 
     /// Returns the framework IRQ identifier of this active interrupt.

@@ -313,6 +313,8 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 ### 启动资源和逐处理器状态的所有权
 
+AArch64、RISC-V 和 x86_64 在 `MappingPlan::select()` 中按候选内存图重新收集可映射 RAM，排除设备与 `NoMap` 区间。EFI 更新内存图或放弃串口预留后，不能沿用旧候选的布局。主核只在最终 `MappingPlan::build()` 中发布布局。调用 `publish_boot_layout` 时，同时保存传给 `plan_layout` 的 RAM 区间。重定位后，`try_virt_to_phys` 借用这些只读区间排除直接映射窗口中的空洞。排查缺页或 DMA 地址转换变慢时，确认每次转换都不会重新遍历设备树或固件内存图。
+
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
 排查外部初始内存文件系统归还时，先区分 `mem::complete_boot_takeover()` 在分配器初始化前释放的旧阶段内存和解包后的归档页。归档页移交有三种终态：待移交只由唯一的 `InitramfsReclaim` 凭证持有，尚未提交时 `reclaimed_initramfs()` 返回 `None`；分配器返回非零管理量后，`complete()` 一次性消费凭证，退役原资源池分配成功才记录 `Transferred` 回执（区间与管理量）并使 `reclaimed_initramfs()` 返回该区间；退役时发现先前已验证的分配记录缺失属于不可恢复的内部不变量失败，返回错误且不记录终态或成功回执，启动方不得继续。整段留在接收方保留容量内时，`from_pages()` 退役原分配并记录 `ReturnedToPool`，公开回执仍为 `None`；`archive_tail()` 或该退役操作发现记录缺失同样按内部不变量失败中止，不记录 `Retained`。分配器拒绝、`retain()` 或丢弃凭证记录 `Retained`，原资源池分配保持存活且不退役。该启动阶段只尝试一次，不重试，也没有从存活资源池记录重建凭证的入口；保留记录用于追踪归属、阻止复用并作为存活分配进入下一次交接，不是重试凭证。若日志显示 `host initramfs pages retained`，检查保留容量、分配记录和分配器错误，不要把这些页再次加入堆。`host initramfs returned to resource arena` 表示整段已归还资源池但未向普通分配器发布回执；`host initramfs reclaimed` 记录管理量与转移区间大小。验证边界必须区分：somehal 宿主测试以真实 `BootResourceArena` 夹具验证资源池归还、普通分配器接纳后的退役与回执、拒收后保留及已验证记录缺失时不发布终态；隔离的 buddy-slab 分配器测试只证明分配器接纳后能重新分配和复用；QEMU axloader 交接用例的 `HANDOFF_INITRAMFS_RECLAIM_PASSED` 证明该 QEMU 路径的真实接管和写读；EFI 固件路径尚未通过，这些结果都不能标为 EFI 固件验证。
@@ -1380,7 +1382,7 @@ FIT 或 FDT initramfs 在 `VM Load` 后、`Memory Map` 前停住时，核对
 `boot_payload::publish()` 的实际机器码。该发布只由启动 CPU 在次处理器和
 消费者启动前执行，必须使用普通 load/store；AArch64 在 MMU 开启前不能
 依赖 `LDXR/LDAXR` 等独占原子操作完成。运行时一次性领取由 somehal 持有同步状态。
-x86_64 的 Rust 入口已在长模式分页环境。次核跳板设置 CR0.PG 后加载对齐的启动栈顶，
+x86_64 的 Rust 入口已在长模式分页环境。次核跳板须在设置 CR0.PG 前同时启用 EFER.LME 和 EFER.NXE。启动栈使用 RAM 直映，首次压栈就会访问带 NX 位的页表项，不能等到 Rust 入口再启用 NXE。开启分页后加载对齐的启动栈顶，
 压入一个零返回槽，再跳转到 C ABI 入口，保证进入时 `RSP + 8` 按 16 字节对齐。
 主核在固件调用结束后屏蔽本地 IRQ，随后切换到最终页表并安装启动 IDT。
 LoongArch 直接入口先设置直接映射窗口和 CRMD.PG；EFI 初始路径由固件提供翻译，
