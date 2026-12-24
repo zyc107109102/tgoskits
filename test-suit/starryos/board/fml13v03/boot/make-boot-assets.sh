@@ -15,10 +15,12 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)
 case_dir="$repo_root/test-suit/starryos/board/fml13v03/boot"
 full_dtb="$repo_root/os/StarryOS/configs/board/fml13v03.dtb"
+framebuffer_overlay="$case_dir/fml13v03-framebuffer-overlay.dts"
 rootfs=${STARRY_ROOTFS:-"$repo_root/target/axbuild/rootfs/rootfs-riscv64-alpine.img"}
 out_dir="$repo_root/target/axbuild/fml13v03-starry"
 initramfs="$out_dir/initramfs.cpio.gz"
 boot_dtb="$out_dir/fml13v03.dtb"
+overlay_dtb="$out_dir/fml13v03-framebuffer-overlay.dtb"
 
 if [ ! -f "$rootfs" ]; then
     (cd "$repo_root" && cargo xtask starry rootfs --arch riscv64)
@@ -31,14 +33,28 @@ if [ ! -f "$full_dtb" ]; then
     echo "board device tree not found: $full_dtb" >&2
     exit 1
 fi
+if [ ! -f "$framebuffer_overlay" ]; then
+    echo "framebuffer overlay not found: $framebuffer_overlay" >&2
+    exit 1
+fi
+command -v dtc >/dev/null || {
+    echo "dtc is required to build the FML13V03 framebuffer DTB" >&2
+    exit 1
+}
+command -v fdtoverlay >/dev/null || {
+    echo "fdtoverlay is required to build the FML13V03 framebuffer DTB" >&2
+    exit 1
+}
 
 mkdir -p "$out_dir"
 
-# The boot DTB is the complete board tree. Keeping every /memory and
-# /reserved-memory node lets someboot derive its RAM map and reservations from
-# firmware data instead of a trimmed copy. CPU-local storage is RAM-backed and
-# needs no separate alias window on RISC-V.
-cp -f "$full_dtb" "$boot_dtb"
+# The boot DTB is the complete board tree. Keep every /memory and
+# /reserved-memory node, then apply the framebuffer overlay: it reserves the
+# scanout U-Boot leaves at 0xff000000 and describes it as a standard
+# simple-framebuffer under /chosen. someboot derives the allocator map from
+# this result.
+dtc -@ -I dts -O dtb -o "$overlay_dtb" "$framebuffer_overlay"
+fdtoverlay -i "$full_dtb" -o "$boot_dtb" "$overlay_dtb"
 
 # Resolve a relative STARRY_ROOTFS before switching to the workspace.
 if [[ "$rootfs" != /* ]]; then

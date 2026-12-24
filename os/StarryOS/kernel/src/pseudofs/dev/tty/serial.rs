@@ -10,6 +10,11 @@ use ax_runtime::{
     },
 };
 use axfs_ng_vfs::{VfsError, VfsResult};
+#[cfg(feature = "usb-keyboard-console")]
+use {
+    crate::sync::RawSpinLock, alloc::collections::VecDeque, ax_runtime::serial::RxFlag,
+    axpoll::IoEvents,
+};
 
 use super::{
     Tty,
@@ -26,6 +31,8 @@ pub type SerialTtyDriver = Tty<SerialReader, SerialWriter>;
 const SERIAL_RX_DRAIN_CHUNK: usize = 256;
 const SERIAL_SYNC_ECHO_LIMIT: usize = 256;
 const SERIAL_DEFAULT_BAUDRATE: u32 = 115_200;
+#[cfg(feature = "usb-keyboard-console")]
+const LOCAL_INPUT_QUEUE_CAP: usize = 4096;
 
 pub struct SerialTtyEntry {
     number: usize,
@@ -60,29 +67,145 @@ struct SerialBackend {
     started: AtomicBool,
 }
 
+#[cfg(feature = "usb-keyboard-console")]
+struct LocalInputQueue {
+    queue: RawSpinLock<VecDeque<u8>>,
+    overflow_warned: AtomicBool,
+}
+
+#[cfg(feature = "usb-keyboard-console")]
+impl LocalInputQueue {
+    fn new() -> Self {
+        Self {
+            queue: RawSpinLock::new(VecDeque::with_capacity(LOCAL_INPUT_QUEUE_CAP)),
+            overflow_warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Enqueues one complete input sequence, dropping it whole on overflow.
+    /// Returns whether the sequence was queued.
+    fn push(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let queued = {
+            let mut queue = self.queue.lock_irqsave();
+            // One callback delivers one complete input sequence. Drop the whole
+            // sequence when it does not fit instead of splitting an escape
+            // sequence across reads.
+            let space = LOCAL_INPUT_QUEUE_CAP.saturating_sub(queue.len());
+            if bytes.len() > space {
+                false
+            } else {
+                queue.extend(bytes.iter().copied());
+                true
+            }
+        };
+        if !queued && !self.overflow_warned.swap(true, Ordering::AcqRel) {
+            warn!("local input queue full; dropping sequence");
+        }
+        queued
+    }
+
+    fn drain(&self, out: &mut [RxItem]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut queue = self.queue.lock_irqsave();
+        let count = out.len().min(queue.len());
+        for slot in out.iter_mut().take(count) {
+            let byte = queue
+                .pop_front()
+                .expect("local input queue length changed while locked");
+            *slot = RxItem::Byte {
+                byte,
+                flag: RxFlag::Normal,
+            };
+        }
+        count
+    }
+
+    fn discard(&self) {
+        self.queue.lock_irqsave().clear();
+    }
+}
+
+/// Optional console input sink used by the USB boot keyboard.
+#[cfg(feature = "usb-keyboard-console")]
+#[derive(Clone)]
+pub(super) struct ConsoleInputSink {
+    local: Arc<LocalInputQueue>,
+    poll_source: Arc<axpoll_set::PollSet>,
+}
+
+#[cfg(feature = "usb-keyboard-console")]
+impl ConsoleInputSink {
+    pub(super) fn send(&self, bytes: &[u8]) {
+        if self.local.push(bytes) {
+            // SAFETY: The caller runs in task context after `push` published
+            // the bytes and released the queue lock. The console reader
+            // observes those bytes under the same lock, and the waker cannot
+            // re-enter a lock held here.
+            unsafe { self.poll_source.wake(IoEvents::IN) };
+        }
+    }
+}
+
 enum SerialInput {
-    Console(TaskConsoleInput),
+    Console {
+        input: TaskConsoleInput,
+        #[cfg(feature = "usb-keyboard-console")]
+        local: Arc<LocalInputQueue>,
+    },
     Port(SerialRxSubscription),
 }
 
 impl SerialInput {
     fn drain(&self, out: &mut [RxItem]) -> usize {
         match self {
-            Self::Console(input) => input.try_read(out),
+            Self::Console {
+                input,
+                #[cfg(feature = "usb-keyboard-console")]
+                local,
+            } => {
+                #[cfg(feature = "usb-keyboard-console")]
+                {
+                    // Drain local input first so a continuous serial stream
+                    // cannot starve it.
+                    let read = local.drain(out);
+                    if read == out.len() {
+                        read
+                    } else {
+                        read + input.try_read(&mut out[read..])
+                    }
+                }
+                #[cfg(not(feature = "usb-keyboard-console"))]
+                {
+                    input.try_read(out)
+                }
+            }
             Self::Port(input) => input.drain(out),
         }
     }
 
     fn discard_pending(&self) -> ax_runtime::RuntimeResult {
         match self {
-            Self::Console(input) => input.discard_pending(),
+            Self::Console {
+                input,
+                #[cfg(feature = "usb-keyboard-console")]
+                local,
+            } => {
+                #[cfg(feature = "usb-keyboard-console")]
+                local.discard();
+                input.discard_pending()
+            }
             Self::Port(input) => input.discard_pending(),
         }
     }
 
     fn poll_source(&self) -> Arc<axpoll_set::PollSet> {
         match self {
-            Self::Console(input) => input.poll_source(),
+            Self::Console { input, .. } => input.poll_source(),
             Self::Port(input) => input.poll_source(),
         }
     }
@@ -143,6 +266,11 @@ pub fn console_device() -> Arc<dyn DeviceDriver> {
         .unwrap_or_else(|| Arc::new(NoConsole))
 }
 
+#[cfg(feature = "usb-keyboard-console")]
+pub(super) fn console_input_sink() -> Option<ConsoleInputSink> {
+    SERIAL_REGISTRY.console_sink()
+}
+
 pub fn arm_console_irq() {
     if let Some(index) = SERIAL_REGISTRY.console_index
         && let Some(entry) = SERIAL_REGISTRY.entries.get(index)
@@ -152,6 +280,18 @@ pub fn arm_console_irq() {
 }
 
 impl SerialRegistry {
+    #[cfg(feature = "usb-keyboard-console")]
+    fn console_sink(&self) -> Option<ConsoleInputSink> {
+        let entry = self.entries.get(self.console_index?)?;
+        let SerialInput::Console { input, local } = &entry.backend.input else {
+            return None;
+        };
+        Some(ConsoleInputSink {
+            local: local.clone(),
+            poll_source: input.poll_source(),
+        })
+    }
+
     fn discover() -> Self {
         let serials = ax_runtime::serial::runtimes();
 
@@ -193,7 +333,14 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     let name = info.name.clone();
     let is_console = console::is_active(&runtime);
     let input = if is_console {
-        SerialInput::Console(console::take_input()?)
+        let input = console::take_input()?;
+        #[cfg(feature = "usb-keyboard-console")]
+        let local = Arc::new(LocalInputQueue::new());
+        SerialInput::Console {
+            input,
+            #[cfg(feature = "usb-keyboard-console")]
+            local,
+        }
     } else {
         SerialInput::Port(
             runtime

@@ -1,0 +1,9 @@
+# Opt-in StarryOS build with EIC770x Win2030 PCIe host initialization enabled.
+# The default FML13V03 profile remains a serial-only initramfs boot.
+target = "riscv64gc-unknown-none-elf"
+features = [
+  "ax-driver/serial",
+  "ax-driver/win2030-pcie",
+]
+log = "Debug"
+max_cpu_num = 1

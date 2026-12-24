@@ -1,11 +1,17 @@
 # Build-time config template for StarryOS on DeepComputing FML13V03 (EIC7702).
-# The boot test uses an initramfs memory root, so only the console serial driver
-# and the RISC-V platform layer are required.
+# The boot test uses an initramfs memory root. Serial remains the debug console
+# while the generic framebuffer console, ESWIN DWC3 xHCI controller, non-coherent
+# DMA, and USB keyboard console bring up the on-board keyboard and display on
+# first boot.
 target = "riscv64gc-unknown-none-elf"
 features = [
   "ax-driver/serial",
+  "ax-driver/eswin-dwc3-xhci",
+  "ax-runtime/framebuffer-console",
+  "ax-runtime/fml13v03-dma",
+  "starry-kernel/usb-keyboard-console",
 ]
-log = "Info"
+log = "Error"
 # FML13V03 exposes 8 HARTs. Use `--smp 1` on `cargo xtask starry build` to
 # reproduce the earlier single-CPU baseline; no 8-HART run is hardware-verified
 # yet.

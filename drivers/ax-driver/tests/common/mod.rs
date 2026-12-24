@@ -1,11 +1,16 @@
 //! Host-only lock and kernel helper providers for deterministic driver tests.
 //! These do not model IRQ, preemption, scheduling, or hardware behavior.
 
+// Host tests compile this module against the std test harness even when the
+// library itself is `no_std`.
+extern crate std;
+
 use core::{
     panic::Location,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
+use std::{sync::Mutex, vec::Vec};
 
 use ax_sync::interface::{AcquireResult, ContextState, LOCK_MODE_READ, LockMetadata};
 use axklib::{
@@ -120,12 +125,28 @@ impl ax_sync::interface::RwLockOps for HostLocks {
 static MMIO_PADDR: AtomicUsize = AtomicUsize::new(0);
 static MMIO_SIZE: AtomicUsize = AtomicUsize::new(0);
 static MMIO_VADDR: AtomicUsize = AtomicUsize::new(0);
+static EXTRA_MMIO_MAPPINGS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+static CACHE_CLEANS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-#[cfg(any(feature = "serial", feature = "starfive-soc"))]
+#[cfg(any(feature = "serial", feature = "starfive-soc", feature = "display"))]
 pub fn register_mmio_mapping(paddr: usize, size: usize, vaddr: usize) {
     MMIO_PADDR.store(paddr, Ordering::SeqCst);
     MMIO_SIZE.store(size, Ordering::SeqCst);
     MMIO_VADDR.store(vaddr, Ordering::SeqCst);
+    EXTRA_MMIO_MAPPINGS
+        .lock()
+        .unwrap()
+        .push((paddr, size, vaddr));
+}
+
+#[cfg(feature = "display")]
+pub fn clear_cache_cleans() {
+    CACHE_CLEANS.lock().unwrap().clear();
+}
+
+#[cfg(feature = "display")]
+pub fn cache_cleans() -> Vec<(usize, usize)> {
+    CACHE_CLEANS.lock().unwrap().clone()
 }
 
 struct KlibImpl;
@@ -137,14 +158,31 @@ impl_trait! {
                 && size == MMIO_SIZE.load(Ordering::SeqCst);
             let ptr = MMIO_VADDR.load(Ordering::SeqCst);
             if matches && ptr != 0 {
-                Ok(VirtAddr::from_usize(ptr))
-            } else {
-                Err(KlibError::Unsupported)
+                return Ok(VirtAddr::from_usize(ptr));
             }
+            for &(mapped_paddr, mapped_size, mapped_vaddr) in
+                EXTRA_MMIO_MAPPINGS.lock().unwrap().iter()
+            {
+                if addr.as_usize() == mapped_paddr && size == mapped_size {
+                    return Ok(VirtAddr::from_usize(mapped_vaddr));
+                }
+            }
+            Err(KlibError::Unsupported)
         }
 
         fn mem_virt_to_phys(addr: VirtAddr) -> PhysAddr {
             PhysAddr::from_usize(addr.as_usize())
+        }
+
+        fn mem_map_reserved_ram(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr> {
+            for &(mapped_paddr, mapped_size, mapped_vaddr) in
+                EXTRA_MMIO_MAPPINGS.lock().unwrap().iter()
+            {
+                if addr.as_usize() == mapped_paddr && size == mapped_size {
+                    return Ok(VirtAddr::from_usize(mapped_vaddr));
+                }
+            }
+            Err(KlibError::Unsupported)
         }
 
         fn mem_map_dma_coherent_uncached(
@@ -158,7 +196,12 @@ impl_trait! {
             Err(KlibError::Unsupported)
         }
 
-        fn dma_cache_clean(_addr: VirtAddr, _size: usize) {}
+        fn dma_cache_clean(addr: VirtAddr, size: usize) {
+            CACHE_CLEANS
+                .lock()
+                .unwrap()
+                .push((addr.as_usize(), size));
+        }
 
         fn dma_cache_invalidate(_addr: VirtAddr, _size: usize) {}
 

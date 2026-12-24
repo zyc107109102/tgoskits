@@ -7,6 +7,7 @@ use futures::{
 use usb_if::{
     descriptor::{ConfigurationDescriptor, DeviceDescriptor},
     err::USBError,
+    host::hub::Speed,
 };
 
 use super::osal::Kernel;
@@ -50,6 +51,7 @@ pub struct Core {
     hubs: BTreeMap<HubId, Hub>,
     root_hub: Option<HubId>,
     pending_root_hub: Option<Box<dyn HubOp>>,
+    pending_connections: Vec<(HubId, PortChangeInfo)>,
     topology: BTreeMap<(HubId, u8), TopologyDevice>,
     inited_devices: BTreeMap<usize, Box<dyn DeviceOp>>,
     next_hub_id: usize,
@@ -67,6 +69,7 @@ impl Core {
         Self {
             root_hub: None,
             pending_root_hub: None,
+            pending_connections: Vec::new(),
             backend: Box::new(backend),
             hubs: BTreeMap::new(),
             topology: BTreeMap::new(),
@@ -100,22 +103,50 @@ impl Core {
         let mut connected = Vec::new();
         let mut disconnected = Vec::new();
 
-        let hub_ids = self.hubs.keys().copied().collect::<Vec<_>>();
+        if self.pending_connections.is_empty() {
+            let hub_ids = self.hubs.keys().copied().collect::<Vec<_>>();
 
-        for id in hub_ids {
-            let events = self.hub_changed_ports(id).await?;
-            for event in events {
-                match event {
-                    PortEvent::Connected(info) => {
-                        let (device, added_hub) = self.connect_port(id, info).await?;
-                        connected.push(device);
-                        is_have_new_hub |= added_hub;
-                    }
-                    PortEvent::Disconnected { port_id } => {
-                        disconnected.extend(self.disconnect_port(id, port_id).await?);
+            for id in hub_ids {
+                let events = self.hub_changed_ports(id).await?;
+                for event in events {
+                    match event {
+                        PortEvent::Connected(info) => self.pending_connections.push((id, info)),
+                        PortEvent::Disconnected { port_id } => {
+                            self.pending_connections.retain(|(hub, pending)| {
+                                !(*hub == id && pending.port_id == port_id)
+                            });
+                            disconnected.extend(self.disconnect_port(id, port_id).await?);
+                        }
                     }
                 }
             }
+        }
+
+        // A failed connection stays queued so a later probe retries it, but it
+        // must not block the other connected ports.
+        let mut failure = None;
+        let queued = self.pending_connections.len();
+        for _ in 0..queued {
+            let Some((hub_id, info)) = self.pending_connections.first().cloned() else {
+                break;
+            };
+            match self.connect_port(hub_id, info).await {
+                Ok((device, added_hub)) => {
+                    self.pending_connections.remove(0);
+                    connected.push(device);
+                    is_have_new_hub |= added_hub;
+                }
+                Err(err) => {
+                    failure = Some(err);
+                    self.pending_connections.rotate_left(1);
+                }
+            }
+        }
+        if connected.is_empty()
+            && !is_have_new_hub
+            && let Some(err) = failure
+        {
+            return Err(err);
         }
 
         Ok((
@@ -135,22 +166,40 @@ impl Core {
         if self.topology.contains_key(&(parent_hub, address.port_id)) {
             return Err(USBError::InterfaceBroken);
         }
-        let parent_slot_id = self
-            .hubs
-            .get(&parent_hub)
-            .ok_or(USBError::NotFound)?
-            .backend
-            .slot_id();
-        let device = self
-            .backend
-            .new_addressed_device(DeviceAddressInfo {
-                root_port_id: address.root_port_id,
-                port_speed: address.port_speed,
-                parent_hub: Some(parent_hub),
-                port_id: address.port_id,
-                infos: self.hub_infos(),
-            })
-            .await?;
+        let parent = self.hubs.get(&parent_hub).ok_or(USBError::NotFound)?;
+        let parent_slot_id = parent.backend.slot_id();
+        let parent_speed = parent.info.speed;
+        let mut attempt = 0u8;
+        let device = loop {
+            let result = self
+                .backend
+                .new_addressed_device(DeviceAddressInfo {
+                    root_port_id: address.root_port_id,
+                    port_speed: address.port_speed,
+                    parent_hub: Some(parent_hub),
+                    port_id: address.port_id,
+                    infos: self.hub_infos(),
+                })
+                .await;
+            match result {
+                Ok(device) => break device,
+                Err(err) => {
+                    attempt += 1;
+                    let behind_tt = matches!(address.port_speed, Speed::Low | Speed::Full)
+                        && matches!(parent_speed, Speed::High);
+                    if !behind_tt || attempt > 2 {
+                        return Err(err);
+                    }
+                    warn!(
+                        "Addressing device on hub {parent_hub:?} port {} failed ({err:?}); \
+                         resetting port and clearing TT buffer",
+                        address.port_id
+                    );
+                    let hub = self.hubs.get_mut(&parent_hub).ok_or(USBError::NotFound)?;
+                    hub.backend.recover_port(address.port_id).await?;
+                }
+            }
+        };
         let device_id = self.allocate_device_id();
         let desc = device.descriptor().clone();
         let configs = device.configuration_descriptors().to_vec();
@@ -258,9 +307,10 @@ impl Core {
 
         loop {
             let (is_have_new_hub, mut changes) = self._probe_devices().await?;
+            let has_new_connection = is_have_new_hub || !changes.connected.is_empty();
             result.connected.append(&mut changes.connected);
             result.disconnected.append(&mut changes.disconnected);
-            if !is_have_new_hub {
+            if !has_new_connection {
                 break;
             }
         }

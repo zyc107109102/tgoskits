@@ -6,7 +6,8 @@ use crab_usb::{EventHandler, USBHost, usb_if::Speed};
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
 use rdrive::{DriverGeneric, probe::OnProbeError};
@@ -22,6 +23,8 @@ use crate::{PciIrqRequirement, binding_info_from_pci};
 mod dwc;
 #[cfg(feature = "rockchip-ehci")]
 mod ehci;
+#[cfg(feature = "eswin-dwc3-xhci")]
+mod eswin_dwc3;
 #[cfg(feature = "sg2002-dwc2")]
 mod sg2002_dwc2;
 #[cfg(feature = "xhci-mmio")]
@@ -37,7 +40,8 @@ pub type UsbHostDeviceGuard = rdrive::DeviceGuard<PlatformUsbHost>;
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
     feature = "xhci-mmio",
-    feature = "xhci-pci"
+    feature = "xhci-pci",
+    feature = "eswin-dwc3-xhci"
 ))]
 mod runtime {
     use core::time::Duration;
@@ -62,7 +66,8 @@ mod runtime {
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
     feature = "xhci-mmio",
-    feature = "xhci-pci"
+    feature = "xhci-pci",
+    feature = "eswin-dwc3-xhci"
 ))]
 pub(crate) use runtime::usb_runtime;
 
@@ -70,7 +75,8 @@ pub(crate) use runtime::usb_runtime;
     feature = "rockchip-dwc-xhci",
     feature = "rockchip-ehci",
     feature = "sg2002-dwc2",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 pub(crate) fn usb_device_dma(coherency: DmaCoherency) -> DeviceDma {
     axklib::dma::device(DmaDeviceInfo::new(

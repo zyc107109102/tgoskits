@@ -160,6 +160,14 @@ impl<C> Future for TWaiter<C> {
     }
 }
 
+impl<C> Drop for TWaiter<C> {
+    fn drop(&mut self) {
+        // The ring reuses this TRB address after it wraps, which needs a new
+        // waiter for the same slot.
+        self.finished.taken.store(false, Ordering::Release);
+    }
+}
+
 impl<C> FinishedData<C> {
     pub fn register(&self, waker: &core::task::Waker) {
         self.waker.register(waker);

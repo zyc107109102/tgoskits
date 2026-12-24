@@ -523,6 +523,7 @@ impl SerialWorker {
                 blocked = true;
                 break;
             }
+            crate::mirror_console_output(&remaining[..written]);
             match source {
                 PendingTxSource::Tty => {
                     let cursor = self.pending_frame.as_mut().unwrap();

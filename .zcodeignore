@@ -1,0 +1,105 @@
+# Sphinx documentation
+/docs/_build/
+
+# PyBuilder
+/target/
+
+# Jupyter Notebook
+/.ipynb_checkpoints
+
+# pyenv
+/.python-version
+
+
+# Environments
+/.env
+/.venv
+/env/
+/venv/
+/ENV/
+/env.bak/
+/venv.bak/
+
+# mkdocs documentation
+/site
+
+# IDEs
+/.idea/
+/.vscode/*
+!/.vscode/launch.json
+!/.vscode/session.py
+!/.vscode/tasks.json
+/.zed/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+
+*-schema.json
+.qemu*
+.build*
+.uboot*
+
+/.cargo/.config-local.toml
+.axconfig*
+*.img
+!.claude/skills/*
+/tmp/*
+*.vi
+
+.arceos*
+.starry*
+.axvisor*
+.board*
+
+# Tooling artifacts
+.direnv/
+.codex
+.agents
+.image.toml
+coverage/
+third_party/
+os/StarryOS-REF
+.Ds_Store
+starry-*.log
+loongarch64-axvisor-guest-tests.md
+
+# GitHub page snapshots accidentally saved into the repo
+*rcore-os_tgoskits*.html
+
+# Resource monitor local artifacts
+/logs/offline-monitor/
+/images/linux-qemu/
+offline-monitor-analysis*.html
+
+# ===== ↑ 以上同步自 .gitignore（「从 .gitignore 同步」只重写以上部分）=====
+.git/
+.hg/
+.svn/
+node_modules/
+bower_components/
+jspm_packages/
+site-packages/
+venv/
+htmlcov/
+lcov-report/
+cmakefiles/
+cmake-build-*/
+bazel-*/
+pods/
+deriveddata/
+storybook-static/
+playwright-report/
+test-results/
+allure-results/
+allure-report/
+cdk.out/
+*.egg-info/
+*.dist-info/
+eggs/
+pip-wheel-metadata/
+wheels/
+# ----- ↑ 以上为 ZCode 默认排除规则（自定义规则请写在本行下方，不会被同步/恢复改动）-----
+# 自定义规则写在下方（本行提示可删除）

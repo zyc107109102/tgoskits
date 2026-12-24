@@ -24,6 +24,8 @@
 //! - `fs`: Enable filesystem support.
 //! - `net`: Enable networking support.
 //! - `display`: Enable graphics support.
+//! - `framebuffer-console`: Mirror console output onto the boot framebuffer
+//!   reported by `ax-display`.
 //!
 //!
 //! Interrupt handling and task scheduling are mandatory runtime capabilities.
@@ -79,6 +81,10 @@ pub mod console;
 mod devices;
 pub mod emergency_console;
 mod error;
+#[cfg(feature = "fml13v03-dma")]
+mod fml13v03_dma;
+#[cfg(feature = "framebuffer-console")]
+mod framebuffer_console;
 mod fs;
 #[cfg(feature = "display")]
 mod gpu_irq_work;
@@ -198,9 +204,17 @@ struct PlatformConsoleWriter {
 impl core::fmt::Write for PlatformConsoleWriter {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         ax_hal::console::write_text_bytes(text.as_bytes());
+        mirror_console_output(text.as_bytes());
         self.written = self.written.saturating_add(text.len());
         Ok(())
     }
+}
+
+fn mirror_console_output(bytes: &[u8]) {
+    #[cfg(feature = "framebuffer-console")]
+    framebuffer_console::write_bytes(bytes);
+    #[cfg(not(feature = "framebuffer-console"))]
+    let _ = bytes;
 }
 
 use core::sync::atomic::{AtomicUsize, Ordering};

@@ -219,9 +219,12 @@ pub(crate) unsafe extern "C" fn gem_open(obj: *mut DrmGemObject, file: *mut DrmF
     if obj.is_null() || file.is_null() {
         return NEG_EINVAL;
     }
-    // SAFETY: The caller retains the live file, initialized by `open`.
+    // Generic drivers without the VirtGPU open hook have no per-file context
+    // state and no host attachment to track; the GEM handle opens normally.
+    // SAFETY: The caller retains the live file; a missing driver-private
+    // pointer simply means this file belongs to a generic KMS device.
     let Ok(private) = (unsafe { file_private(file) }) else {
-        return NEG_EINVAL;
+        return 0;
     };
     let node = kmalloc(size_of::<AttachedResource>(), GFP_KERNEL).cast::<AttachedResource>();
     if node.is_null() {

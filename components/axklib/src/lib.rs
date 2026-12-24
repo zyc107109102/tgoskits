@@ -128,6 +128,21 @@ pub trait Klib {
     /// Translates a kernel virtual address to the corresponding physical address.
     fn mem_virt_to_phys(addr: VirtAddr) -> PhysAddr;
 
+    /// Maps exclusive firmware-reserved RAM through the cached kernel direct map.
+    ///
+    /// The implementation must verify that `addr..addr + size` lies inside a
+    /// reserved RAM region (not free, reclaimable, device, uncached or no-map)
+    /// and that an existing cacheable, writable kernel direct mapping covers
+    /// the whole range before returning its direct-map virtual address.
+    /// Callers maintain CPU cache ownership of the returned address with
+    /// [`Klib::dma_cache_clean`] and [`Klib::dma_cache_invalidate`].
+    ///
+    /// Implementations that cannot prove the mapping return
+    /// [`KlibError::Unsupported`]; that is also the default.
+    fn mem_map_reserved_ram(_addr: PhysAddr, _size: usize) -> KlibResult<VirtAddr> {
+        Err(KlibError::Unsupported)
+    }
+
     /// Maps newly allocated pages through an independent uncached kernel alias.
     ///
     /// This is not a general-purpose memory attribute switching API. Callers
@@ -271,7 +286,8 @@ pub mod cpu {
 pub mod mem {
     pub use super::klib::{
         mem_iomap as iomap, mem_map_dma_coherent_uncached as map_dma_coherent_uncached,
-        mem_unmap_dma_coherent as unmap_dma_coherent, mem_virt_to_phys as virt_to_phys,
+        mem_map_reserved_ram as map_reserved_ram, mem_unmap_dma_coherent as unmap_dma_coherent,
+        mem_virt_to_phys as virt_to_phys,
     };
 }
 

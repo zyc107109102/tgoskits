@@ -58,8 +58,31 @@ struct Inner {
     device: ErasedInputDevice,
     read_ahead: VecDeque<(Duration, Event)>,
     key_state: Bitmap<KEY_CNT>,
+    #[cfg(feature = "usb-keyboard-console")]
+    open_count: usize,
 }
 impl Inner {
+    fn update_key_state(&mut self, event: Event) {
+        if event.event_type == EventType::Key as u16 {
+            if event.value == 0 {
+                self.key_state.set(event.code as usize, false);
+            } else if event.value == 1 {
+                self.key_state.set(event.code as usize, true);
+            }
+        }
+    }
+
+    fn enqueue_event(&mut self, event: Event) {
+        self.update_key_state(event);
+        if self.read_ahead.len() >= READ_AHEAD_CAP {
+            // Mirror Linux evdev: drop oldest on overflow so the most
+            // recent input wins. Keeps the driver ring from stalling
+            // under a burst we cannot forward to a slow reader.
+            self.read_ahead.pop_front();
+        }
+        self.read_ahead.push_back((wall_time(), event));
+    }
+
     /// Drain everything the driver currently has buffered into `read_ahead`,
     /// updating cached key state along the way. Stops at the first
     /// `InputError::Again` (driver queue empty) or after a hard ceiling of
@@ -69,23 +92,7 @@ impl Inner {
     fn drain_into_queue(&mut self) -> bool {
         for _ in 0..READ_AHEAD_CAP {
             match self.device.read_event() {
-                Ok(event) => {
-                    if event.event_type == EventType::Key as u16 {
-                        if event.value == 0 {
-                            self.key_state.set(event.code as usize, false);
-                        } else if event.value == 1 {
-                            self.key_state.set(event.code as usize, true);
-                        }
-                    }
-                    if self.read_ahead.len() >= READ_AHEAD_CAP {
-                        // Mirror Linux evdev: drop oldest on overflow so
-                        // the most recent input wins. Keeps the driver
-                        // ring from stalling under a burst we cannot
-                        // forward to a slow reader.
-                        self.read_ahead.pop_front();
-                    }
-                    self.read_ahead.push_back((wall_time(), event));
-                }
+                Ok(event) => self.enqueue_event(event),
                 Err(InputError::Again) => break,
                 Err(err) => {
                     warn!("Failed to read event: {err:?}");
@@ -149,10 +156,25 @@ pub struct EventDev {
     /// underlying `Error::IoError` when the AbsInfo selector has size 0,
     /// which would otherwise surface as EIO and confuse libinput.
     abs_bits: [u8; ABS_MAX.div_ceil(8)],
+    /// Whether this node carries the boot USB keyboard stream. Only that
+    /// device tracks opens and gates console forwarding on them.
+    #[cfg(feature = "usb-keyboard-console")]
+    keyboard_input: bool,
 }
 
 impl EventDev {
-    pub fn new(mut device: ErasedInputDevice) -> Self {
+    pub fn new(device: ErasedInputDevice) -> Self {
+        Self::new_inner(device)
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    pub(crate) fn new_usb_keyboard(device: ErasedInputDevice) -> Self {
+        let mut event_dev = Self::new_inner(device);
+        event_dev.keyboard_input = true;
+        event_dev
+    }
+
+    fn new_inner(mut device: ErasedInputDevice) -> Self {
         let mut ev_bits = Bitmap::new();
         for i in 0..EventType::COUNT {
             let Some(ty) = EventType::from_repr(i) else {
@@ -192,6 +214,8 @@ impl EventDev {
                 device,
                 read_ahead: VecDeque::with_capacity(READ_AHEAD_CAP),
                 key_state: Bitmap::new(),
+                #[cfg(feature = "usb-keyboard-console")]
+                open_count: 0,
             }),
             waiters: PollSet::new(),
             irq,
@@ -202,7 +226,39 @@ impl EventDev {
             ev_bits,
             prop_bits,
             abs_bits,
+            #[cfg(feature = "usb-keyboard-console")]
+            keyboard_input: false,
         }
+    }
+
+    /// Enqueues one complete input frame and wakes poll waiters after the
+    /// frame lock is released. Key state is tracked even while no reader is
+    /// open, but frames are not queued until a reader opens the node so a
+    /// later read cannot replay keys typed at the console.
+    ///
+    /// Returns whether a reader currently has this node open.
+    #[cfg(feature = "usb-keyboard-console")]
+    pub(crate) fn enqueue_frame(&self, events: &[Event]) -> bool {
+        let (queued, open) = {
+            let mut inner = self.inner.lock_irqsave();
+            let open = inner.open_count > 0;
+            let mut queued = false;
+            for event in events {
+                if open {
+                    inner.enqueue_event(*event);
+                    queued = true;
+                } else {
+                    inner.update_key_state(*event);
+                }
+            }
+            (queued, open)
+        };
+        if queued {
+            // SAFETY: `queued` was published before the inner lock was
+            // released, and poll registration observes the same lock.
+            unsafe { self.waiters.wake(IoEvents::IN) };
+        }
+        open
     }
 
     fn axis_supported(&self, axis: u8) -> bool {
@@ -434,6 +490,29 @@ pub extern "C" fn ongkey() {
 }
 
 impl DeviceDriver for EventDev {
+    #[cfg(feature = "usb-keyboard-console")]
+    fn open(&self, _exclusive: bool) -> VfsResult<()> {
+        if self.keyboard_input {
+            let mut inner = self.inner.lock_irqsave();
+            if inner.open_count == 0 {
+                inner.read_ahead.clear();
+            }
+            inner.open_count = inner.open_count.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    fn close(&self, _exclusive: bool) {
+        if self.keyboard_input {
+            let mut inner = self.inner.lock_irqsave();
+            inner.open_count = inner.open_count.saturating_sub(1);
+            if inner.open_count == 0 {
+                inner.read_ahead.clear();
+            }
+        }
+    }
+
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -708,6 +787,19 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
         if is_mouse && mice_alias.is_none() {
             mice_alias = Some(event_dev);
         }
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    if let Some(event_dev) = super::tty::init_usb_keyboard() {
+        let dev = DeviceNode::new(
+            fs.clone(),
+            SpecialNodeKind::CharacterDevice,
+            DeviceId::new(13, 64 + input_id),
+            event_dev,
+        );
+        inputs.add(format!("event{input_id}"), dev.into_ops());
+        error!("kbd-diag: event{input_id} published");
+        input_id += 1;
     }
 
     if let Some(event_dev) = mice_alias {

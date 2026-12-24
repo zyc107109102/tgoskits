@@ -3,6 +3,8 @@ mod pts;
 mod pty;
 mod serial;
 mod terminal;
+#[cfg(feature = "usb-keyboard-console")]
+mod usb_keyboard;
 mod usb_serial;
 
 use alloc::{
@@ -42,6 +44,11 @@ use crate::{
         send_signal_to_process_group_ref,
     },
 };
+
+#[cfg(feature = "usb-keyboard-console")]
+pub(super) fn init_usb_keyboard() -> Option<Arc<super::event::EventDev>> {
+    usb_keyboard::init()
+}
 
 const TCIFLUSH: usize = 0;
 const TCOFLUSH: usize = 1;

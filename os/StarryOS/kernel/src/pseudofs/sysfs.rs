@@ -42,6 +42,18 @@ use crate::pseudofs::{
     SimpleSymlink,
 };
 
+/// Whether the registered DRM device publishes its primary card0 node.
+/// Generic KMS backends without the `DRIVER_RENDER` feature have card0 only,
+/// and their sysfs must not advertise a fake renderD128.
+fn primary_node_present() -> bool {
+    ax_drm::device().is_some_and(|device| device.primary_minor_index().is_some())
+}
+
+/// Whether the registered DRM device publishes a render node.
+fn render_node_present() -> bool {
+    ax_drm::device().is_some_and(|device| device.render_minor_index().is_some())
+}
+
 macro_rules! sysfs_entry {
     ($name:expr, | $context:ident | $ops:expr) => {
         StaticEntry {
@@ -101,10 +113,6 @@ const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"]
 
 fn gpu_identity() -> Option<GpuIdentity> {
     ax_gpu::identity()
-}
-
-fn gpu_present() -> bool {
-    ax_gpu::has_gpu()
 }
 
 fn framebuffer_present() -> bool {
@@ -179,9 +187,11 @@ struct DevCharDir {
 impl SimpleDirOps for DevCharDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         let mut v: Vec<Cow<'a, str>> = Vec::new();
-        if gpu_present() {
+        if primary_node_present() {
             v.push(Cow::Owned(format!("{DRM_MAJOR}:0")));
-            v.push(Cow::Owned(format!("{DRM_MAJOR}:128")));
+            if render_node_present() {
+                v.push(Cow::Owned(format!("{DRM_MAJOR}:128")));
+            }
         }
         if framebuffer_present() {
             v.push(Cow::Owned(format!("{FB_MAJOR}:0")));
@@ -201,8 +211,12 @@ impl SimpleDirOps for DevCharDir {
             .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
             .ok_or(VfsError::NotFound)?;
         let target = match (maj, min) {
-            (DRM_MAJOR, 0) if gpu_present() => "../../devices/virtual/drm/card0".to_owned(),
-            (DRM_MAJOR, 128) if gpu_present() => "../../devices/virtual/drm/renderD128".to_owned(),
+            (DRM_MAJOR, 0) if primary_node_present() => {
+                "../../devices/virtual/drm/card0".to_owned()
+            }
+            (DRM_MAJOR, 128) if render_node_present() => {
+                "../../devices/virtual/drm/renderD128".to_owned()
+            }
             (FB_MAJOR, 0) if framebuffer_present() => {
                 "../../devices/virtual/graphics/fb0".to_owned()
             }
@@ -243,10 +257,10 @@ const CLASS_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
 ];
 
 const DRM_CLASS: &[StaticEntry<Arc<SimpleFs>>] = &[
-    sysfs_entry!("card0", |fs| class_link(fs, gpu_present(), "drm/card0")),
+    sysfs_entry!("card0", |fs| class_link(fs, primary_node_present(), "drm/card0")),
     sysfs_entry!("renderD128", |fs| class_link(
         fs,
-        gpu_present(),
+        render_node_present(),
         "drm/renderD128"
     )),
 ];
@@ -700,11 +714,19 @@ fn cpu_range_string() -> String {
 /// "virtual" (non-bus) devices.
 const VIRTUAL_ENTRIES: &[StaticEntry<Arc<SimpleFs>>] = &[
     sysfs_entry!("drm", |fs| {
-        let entries = if gpu_present() {
-            &[
-                ("card0", (DRM_MAJOR, 0), "dri/card0"),
-                ("renderD128", (DRM_MAJOR, 128), "dri/renderD128"),
-            ][..]
+        // Static table slices selected by the nodes the registered DRM driver
+        // actually owns: card0 only without DRIVER_RENDER, both entries with
+        // it, none without a registered device.
+        const DRM_CARD_AND_RENDER: [(&str, (u32, u32), &str); 2] = [
+            ("card0", (DRM_MAJOR, 0), "dri/card0"),
+            ("renderD128", (DRM_MAJOR, 128), "dri/renderD128"),
+        ];
+        let entries: &[(&str, (u32, u32), &str)] = if primary_node_present() {
+            if render_node_present() {
+                &DRM_CARD_AND_RENDER
+            } else {
+                &DRM_CARD_AND_RENDER[..1]
+            }
         } else {
             &[]
         };
@@ -1018,7 +1040,7 @@ const PLATFORM_ATTRIBUTES: &[StaticEntry<PlatformDeviceDir>] = &[
     .into())),
     // libdrm stats this directory to recognize that the device is DRM.
     sysfs_entry!("drm", |device| {
-        if device.identity.is_some() {
+        if device.identity.is_some() && primary_node_present() {
             Ok(platform_drm_directory(device.fs.clone()).into())
         } else {
             Err(VfsError::NotFound)
@@ -1061,14 +1083,20 @@ fn pci_attribute(
     Ok(sysfs_file(device.fs.clone(), move || Ok(body.clone())).into())
 }
 
-/// DRM children of the currently bound GPU's sysfs parent.
+/// DRM children of the currently bound GPU's sysfs parent. The render node
+/// link follows the registered driver's `DRIVER_RENDER` feature, so a
+/// generic simpledrm surface advertises card0 only.
 fn platform_drm_directory(fs: Arc<SimpleFs>) -> DirMaker {
     let mut entries = DirSchema::new();
-    for (name, target) in [
-        ("card0", "../../../virtual/drm/card0"),
-        ("renderD128", "../../../virtual/drm/renderD128"),
-    ] {
-        entries.add(name, sysfs_link(fs.clone(), move || Ok(target.to_owned())));
+    entries.add(
+        "card0",
+        sysfs_link(fs.clone(), || Ok("../../../virtual/drm/card0".to_owned())),
+    );
+    if render_node_present() {
+        entries.add(
+            "renderD128",
+            sysfs_link(fs.clone(), || Ok("../../../virtual/drm/renderD128".to_owned())),
+        );
     }
     SimpleDir::new_maker(fs, Arc::new(entries))
 }

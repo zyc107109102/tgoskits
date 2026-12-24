@@ -23,6 +23,12 @@ pub trait HubOp: Send + 'static + Any {
     fn disconnect(&mut self) -> BoxFuture<'_, Result<(), USBError>> {
         Box::pin(async { Ok(()) })
     }
+    /// Resets a port and clears its transaction translator state after a
+    /// failed device address attempt.
+    fn recover_port(&mut self, port_id: u8) -> BoxFuture<'_, Result<(), USBError>> {
+        let _ = port_id;
+        Box::pin(async { Ok(()) })
+    }
     fn slot_id(&self) -> u8;
 }
 

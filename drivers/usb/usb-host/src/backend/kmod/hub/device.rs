@@ -94,6 +94,18 @@ impl HubOp for HubDevice {
     fn disconnect(&mut self) -> BoxFuture<'_, Result<(), USBError>> {
         self.data.dev.disconnect().boxed()
     }
+
+    fn recover_port(&mut self, port_id: u8) -> BoxFuture<'_, Result<(), USBError>> {
+        async move {
+            debug!("Recovering hub port {port_id}: reset and clear TT buffer");
+            self.clear_tt_buffer(port_id).await?;
+            let (status, _) = self.get_port_status(port_id).await?;
+            self.reset_port(port_id, &status).await?;
+            self.wait_for_port_enabled(port_id).await?;
+            Ok(())
+        }
+        .boxed()
+    }
 }
 
 impl HubDevice {
@@ -197,6 +209,9 @@ impl HubDevice {
                 self.data.ports[port_idx as usize].state = PortState::Probed;
 
                 changed_ports.push(PortEvent::Connected(validation_result));
+                // Enumerate one external hub port per scan so devices are
+                // addressed sequentially without resetting the next port yet.
+                return Ok(changed_ports);
             }
 
             if change.enabled_changed {
@@ -263,6 +278,7 @@ impl HubDevice {
         // protocol = 2: High Speed Multi TT
         // protocol = 3: SuperSpeed Hub (no TT)
         let device_protocol = self.data.dev.descriptor().protocol;
+        let mut claim_single_tt_interface = false;
 
         match device_protocol {
             HUB_PR_FS => {
@@ -271,6 +287,7 @@ impl HubDevice {
             HUB_PR_HS_SINGLE_TT => {
                 info.speed = Speed::High;
                 debug!("Hub is High Speed with Single TT");
+                claim_single_tt_interface = true;
             }
             HUB_PR_HS_MULTI_TT => {
                 info.speed = Speed::High;
@@ -326,6 +343,18 @@ impl HubDevice {
 
         // 更新 xHCI Slot Context（如果后端支持）
         self.data.dev.update_hub(params).await?;
+
+        if claim_single_tt_interface {
+            // Configure the hub's interrupt endpoint (DCI 3) after the hub
+            // fields are in the slot context, so the slot becomes Configured
+            // while retaining Hub/Number of Ports for TT split transactions.
+            match self.data.dev.claim_interface(0, 0).await {
+                Ok(session) => {
+                    self.data.interface_session = Some(session);
+                }
+                Err(e) => debug!("claim hub interface failed: {e}"),
+            }
+        }
 
         if info.hub_depth > -1 && self.is_superspeed() {
             assert!(
@@ -551,6 +580,31 @@ impl HubDevice {
         Ok(())
     }
 
+    /// Clears the hub transaction translator state for the control endpoint
+    /// of the unaddressed device on `port_id` (hub class ClearTTBuffer).
+    async fn clear_tt_buffer(&mut self, port_id: u8) -> Result<(), USBError> {
+        let multi_tt = self.data.dev.descriptor().protocol == HUB_PR_HS_MULTI_TT;
+        let tt_port = if multi_tt { port_id } else { 1 };
+        for value in [0x8000u16, 0x0000] {
+            self.data
+                .dev
+                .ctrl_ep_mut()
+                .control_out(
+                    ControlSetup {
+                        request_type: RequestType::Class,
+                        recipient: Recipient::Other,
+                        request: Request::Other(8),
+                        value,
+                        index: tt_port as u16,
+                    },
+                    &[],
+                )
+                .await
+                .map_err(USBError::from)?;
+        }
+        Ok(())
+    }
+
     /// 清除端口特性
     async fn clear_port_feature(
         &mut self,
@@ -675,6 +729,8 @@ impl HubDevice {
                 // 清除复位完成标志
                 self.clear_port_feature(port_id, PortFeature::CReset)
                     .await?;
+                // TRSTRCY recovery time before the device answers at address 0.
+                self.kernel.delay(Duration::from_millis(10));
                 info!("Port {} reset complete", port_id);
                 return Ok(());
             }

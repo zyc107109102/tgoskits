@@ -20,6 +20,8 @@ use core::{
     time::Duration,
 };
 
+#[cfg(feature = "usb-keyboard-console")]
+use ax_std::os::arceos::task::time::MonotonicInstant;
 use ax_std::os::arceos::task::{executor::LocalExecutor, thread::current::current_thread_handle};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
@@ -139,7 +141,7 @@ pub(crate) struct UsbDeviceSnapshotInfo {
     pub(crate) bus_num: u8,
     pub(crate) device_num: u8,
     pub(crate) descriptor_blob: Vec<u8>,
-    #[cfg(feature = "uvc")]
+    #[cfg(any(feature = "uvc", feature = "usb-keyboard-console"))]
     pub(crate) generation: u64,
 }
 
@@ -176,6 +178,11 @@ impl UsbDeviceHandle {
         self.lease.bulk_out(endpoint, data)
     }
 
+    #[cfg(feature = "usb-keyboard-console")]
+    pub(crate) fn interrupt_in(&self, endpoint: u8, data: &mut [u8]) -> StarryResult<usize> {
+        self.lease.interrupt_in(endpoint, data)
+    }
+
     #[cfg(feature = "uvc")]
     pub(crate) fn submit_endpoint_transfer(
         &self,
@@ -191,6 +198,44 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
         return Vec::new();
     };
 
+    collect_usb_device_snapshots(&manager)
+}
+
+#[cfg(feature = "usb-keyboard-console")]
+fn monotonic_now() -> MonotonicInstant {
+    MonotonicInstant::from_nanos(ax_runtime::hal::time::monotonic_time_nanos())
+        .expect("platform monotonic clock exceeded the signed ktime domain")
+}
+
+#[cfg(feature = "usb-keyboard-console")]
+pub(crate) fn wait_for_usb_device<T>(
+    timeout: Duration,
+    mut try_match: impl FnMut(&[UsbDeviceSnapshotInfo]) -> Option<T>,
+) -> Option<T> {
+    let manager = manager()?;
+    let deadline = monotonic_now().deadline_after(timeout);
+    loop {
+        if !manager.has_hosts() {
+            return None;
+        }
+        let observed = manager.device_change_seq();
+        let snapshots = collect_usb_device_snapshots(&manager);
+        if let Some(found) = try_match(&snapshots) {
+            return Some(found);
+        }
+        // wait_until_deadline returns !condition() at expiry, so a sequence
+        // change racing the snapshot can hide expiry. Enforce the absolute
+        // deadline here even when the wait reports a condition win.
+        let wait_timed_out = manager.wait_for_device_change(observed, deadline);
+        if wait_timed_out || monotonic_now().reached(deadline) {
+            // Recheck once after the absolute deadline in case publication raced it.
+            let snapshots = collect_usb_device_snapshots(&manager);
+            return try_match(&snapshots);
+        }
+    }
+}
+
+fn collect_usb_device_snapshots(manager: &UsbFsManager) -> Vec<UsbDeviceSnapshotInfo> {
     let mut snapshots = Vec::new();
     for bus_num in manager.bus_numbers() {
         for device_num in manager.device_numbers(bus_num) {
@@ -199,13 +244,13 @@ pub(crate) fn usb_device_snapshots() -> Vec<UsbDeviceSnapshotInfo> {
             else {
                 continue;
             };
-            #[cfg(not(feature = "uvc"))]
+            #[cfg(not(any(feature = "uvc", feature = "usb-keyboard-console")))]
             let _ = generation;
             snapshots.push(UsbDeviceSnapshotInfo {
                 bus_num,
                 device_num,
                 descriptor_blob: snapshot.descriptor_blob,
-                #[cfg(feature = "uvc")]
+                #[cfg(any(feature = "uvc", feature = "usb-keyboard-console"))]
                 generation,
             });
         }
@@ -226,16 +271,26 @@ pub(crate) fn acquire_usb_device(bus_num: u8, device_num: u8) -> StarryResult<Us
         .map(|lease| UsbDeviceHandle { lease })
 }
 
+#[cfg(any(feature = "uvc", feature = "usb-keyboard-console"))]
+pub(crate) fn acquire_usb_device_generation_for(
+    bus_num: u8,
+    device_num: u8,
+    generation: u64,
+    driver_name: &'static str,
+) -> StarryResult<UsbDeviceHandle> {
+    let manager = manager().ok_or(StarryError::NoSuchDevice)?;
+    manager
+        .acquire_device(bus_num, device_num, Some(driver_name), Some(generation))
+        .map(|lease| UsbDeviceHandle { lease })
+}
+
 #[cfg(feature = "uvc")]
 pub(crate) fn acquire_usb_device_generation(
     bus_num: u8,
     device_num: u8,
     generation: u64,
 ) -> StarryResult<UsbDeviceHandle> {
-    let manager = manager().ok_or(StarryError::NoSuchDevice)?;
-    manager
-        .acquire_device(bus_num, device_num, Some("uvcvideo"), Some(generation))
-        .map(|lease| UsbDeviceHandle { lease })
+    acquire_usb_device_generation_for(bus_num, device_num, generation, "uvcvideo")
 }
 
 fn open_usbfs_file(

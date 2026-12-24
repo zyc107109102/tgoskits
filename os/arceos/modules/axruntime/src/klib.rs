@@ -117,7 +117,78 @@ fn map_irq_error(err: IrqError) -> KlibError {
 }
 
 fn dma_cache_range(op: ax_hal::mem::DCacheOp, addr: VirtAddr, size: usize) {
+    #[cfg(feature = "fml13v03-dma")]
+    crate::fml13v03_dma::maintain_cache(op, addr, size);
+    #[cfg(not(feature = "fml13v03-dma"))]
     ax_hal::mem::dcache_range(op, addr, size);
+}
+
+/// Returns the cached direct-map address of exclusive firmware-reserved RAM.
+///
+/// The range must sit inside one reserved, cacheable RAM region and be fully
+/// covered by cacheable, writable kernel direct-map leaves. Anything else —
+/// free or reclaimable memory, device/uncached/no-map regions, holes in the
+/// direct map — is rejected so callers cannot write through an unverified
+/// alias.
+#[cfg(feature = "paging")]
+fn reserved_ram_direct_map(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr> {
+    use ax_hal::{mem::MemRegionFlags, paging::MappingFlags};
+
+    if size == 0 {
+        return Err(KlibError::InvalidInput);
+    }
+    let start = addr.as_usize();
+    let end = start.checked_add(size).ok_or(KlibError::InvalidInput)?;
+    let reserved = ax_hal::mem::memory_regions().any(|region| {
+        let region_start = region.paddr.as_usize();
+        let Some(region_end) = region_start.checked_add(region.size) else {
+            return false;
+        };
+        region.flags.contains(MemRegionFlags::RESERVED)
+            && region.flags.contains(MemRegionFlags::READ)
+            && region.flags.contains(MemRegionFlags::WRITE)
+            && !region.flags.intersects(
+                MemRegionFlags::FREE
+                    | MemRegionFlags::RECLAIMABLE
+                    | MemRegionFlags::DEVICE
+                    | MemRegionFlags::UNCACHED
+                    | MemRegionFlags::NO_MAP,
+            )
+            && region_start <= start
+            && end <= region_end
+    });
+    if !reserved {
+        return Err(KlibError::Unsupported);
+    }
+
+    let virt = ax_hal::mem::phys_to_virt(addr);
+    let virt_end = virt
+        .as_usize()
+        .checked_add(size)
+        .ok_or(KlibError::InvalidInput)?;
+    let mut cursor = virt.as_usize();
+    while cursor < virt_end {
+        let (flags, page_size) =
+            crate::kernel_mapping::query_kernel_mapping(VirtAddr::from_usize(cursor))
+                .map_err(crate::error::runtime_error_to_klib_error)?;
+        if !flags.contains(MappingFlags::READ | MappingFlags::WRITE)
+            || flags.intersects(MappingFlags::DEVICE | MappingFlags::UNCACHED)
+        {
+            return Err(KlibError::Unsupported);
+        }
+        if page_size == 0 || !page_size.is_power_of_two() {
+            return Err(KlibError::BadState);
+        }
+        let leaf_start = cursor & !(page_size - 1);
+        let next = leaf_start
+            .checked_add(page_size)
+            .ok_or(KlibError::BadState)?;
+        if next <= cursor {
+            return Err(KlibError::BadState);
+        }
+        cursor = next;
+    }
+    Ok(virt)
 }
 
 fn validate_dma_allocation(
@@ -162,6 +233,18 @@ impl_trait! {
             ax_hal::mem::virt_to_phys(addr)
         }
 
+        fn mem_map_reserved_ram(addr: PhysAddr, size: usize) -> KlibResult<VirtAddr> {
+            #[cfg(feature = "paging")]
+            {
+                reserved_ram_direct_map(addr, size)
+            }
+            #[cfg(not(feature = "paging"))]
+            {
+                let _ = (addr, size);
+                Err(KlibError::Unsupported)
+            }
+        }
+
         fn dma_cache_clean(addr: VirtAddr, size: usize) {
             dma_cache_range(ax_hal::mem::DCacheOp::Clean, addr, size);
         }
@@ -184,8 +267,17 @@ impl_trait! {
                     return DmaCoherentMappingOutcome::Mapped(addr);
                 };
 
+                #[cfg(feature = "fml13v03-dma")]
+                crate::fml13v03_dma::maintain_cache(
+                    ax_hal::mem::DCacheOp::CleanInvalidate,
+                    start,
+                    size,
+                );
+                #[cfg(not(feature = "fml13v03-dma"))]
                 ax_hal::mem::dma_coherent_before_map_uncached(start, size);
                 let paddr = ax_hal::mem::virt_to_phys(start);
+                #[cfg(feature = "fml13v03-dma")]
+                let paddr = crate::fml13v03_dma::uncached_paddr(paddr);
                 let alias = match crate::kernel_mapping::map_dma_coherent_alias(paddr, size) {
                     Ok(alias) => alias,
                     Err(crate::kernel_mapping::MappingTransactionError::NotStarted(err)) => {

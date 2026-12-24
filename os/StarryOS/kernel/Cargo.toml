@@ -52,6 +52,7 @@ sg2002-cvi-usb-camera = [
     "dep:sg200x-jpu",
 ]
 uvc = ["dep:ax-media", "dep:media-uvc"]
+usb-keyboard-console = ["dep:usb-keyboard"]
 axtest = ["ax-runtime/fault-injection", "ax-alloc/alloc-audit", "dep:axtest"]
 axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 
@@ -106,6 +107,7 @@ sg2002-tpu = { workspace = true, optional = true }
 k230-kpu = { workspace = true, optional = true }
 crab-usb.workspace = true
 usb-serial.workspace = true
+usb-keyboard = { workspace = true, optional = true }
 rdrive.workspace = true
 ax-media = { workspace = true, optional = true }
 media-uvc = { workspace = true, optional = true }

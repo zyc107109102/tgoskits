@@ -7,6 +7,8 @@ use core::{
 };
 
 use ax_std::os::arceos::task::sync::WaitQueue;
+#[cfg(feature = "usb-keyboard-console")]
+use ax_std::os::arceos::task::time::MonotonicDeadline;
 use crab_usb::{
     Device, DeviceInfo, EndpointHandle, InterfaceSession, ProbeChanges,
     usb_if::{
@@ -279,6 +281,10 @@ pub(super) struct UsbFsManager {
     usb_activity: UsbActivity,
     irq_notify: IrqNotify,
     next_connect_generation: AtomicU64,
+    #[cfg(feature = "usb-keyboard-console")]
+    device_change_seq: AtomicU64,
+    #[cfg(feature = "usb-keyboard-console")]
+    device_change_waiters: WaitQueue,
 }
 
 struct UsbActivity {
@@ -499,6 +505,39 @@ impl UsbFsManager {
             usb_activity: UsbActivity::new(),
             irq_notify: IrqNotify::new(),
             next_connect_generation: AtomicU64::new(1),
+            #[cfg(feature = "usb-keyboard-console")]
+            device_change_seq: AtomicU64::new(0),
+            #[cfg(feature = "usb-keyboard-console")]
+            device_change_waiters: WaitQueue::new(),
+        }
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    pub(super) fn device_change_seq(&self) -> u64 {
+        self.device_change_seq.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    pub(super) fn wait_for_device_change(
+        &self,
+        observed: u64,
+        deadline: MonotonicDeadline,
+    ) -> bool {
+        self.device_change_waiters
+            .wait_until_deadline(deadline, || self.device_change_seq() != observed)
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    fn mark_device_change(&self, changed: bool) {
+        if changed {
+            self.device_change_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(feature = "usb-keyboard-console")]
+    fn notify_device_change(&self, changed: bool) {
+        if changed {
+            self.device_change_waiters.notify_all();
         }
     }
 
@@ -602,21 +641,33 @@ impl UsbFsManager {
             host.refresh.disable();
         }
 
-        let disconnected = state
+        #[cfg(feature = "usb-keyboard-console")]
+        let mut devices_changed = false;
+        let mut disconnected = Vec::new();
+        for record in state
             .devices
             .values_mut()
             .filter(|record| record.host_device_id == device_id)
-            .filter_map(|record| {
-                record.present = false;
-                record.openable = false;
-                record.unopened_info = None;
-                record.live_device.take()
-            })
-            .collect::<Vec<_>>();
+        {
+            #[cfg(feature = "usb-keyboard-console")]
+            if record.present {
+                devices_changed = true;
+            }
+            record.present = false;
+            record.openable = false;
+            record.unopened_info = None;
+            if let Some(live_device) = record.live_device.take() {
+                disconnected.push(live_device);
+            }
+        }
         state
             .devices
             .retain(|_, record| record.host_device_id != device_id || record.open_count != 0);
+        #[cfg(feature = "usb-keyboard-console")]
+        self.mark_device_change(devices_changed);
         drop(state);
+        #[cfg(feature = "usb-keyboard-console")]
+        self.notify_device_change(devices_changed);
         for live_device in disconnected {
             let _ = crate::task::future::block_on(live_device.device.lock().disconnect());
         }
@@ -725,7 +776,7 @@ impl UsbFsManager {
             drop(guard);
             match probe_result {
                 Ok(devices) => {
-                    self.apply_probe_results(device_id, bus_num, devices);
+                    self.apply_probe_results(device_id, bus_num, devices, "refresh");
                     self.finish_host_refresh(device_id);
                 }
                 Err(err) => {
@@ -959,11 +1010,21 @@ impl UsbFsManager {
         }
     }
 
-    fn apply_probe_results(&self, device_id: RDriveDeviceId, bus_num: u8, changes: ProbeChanges) {
+    fn apply_probe_results(
+        &self,
+        device_id: RDriveDeviceId,
+        bus_num: u8,
+        changes: ProbeChanges,
+        source: &'static str,
+    ) {
         let ProbeChanges {
             connected: devices,
             disconnected,
         } = changes;
+        #[cfg(feature = "usb-keyboard-console")]
+        let devices_changed = !devices.is_empty() || !disconnected.is_empty();
+        let disconnected_ids = disconnected.clone();
+        let mut connected_diag = Vec::new();
         let mut state = self.state.lock_irqsave();
         let Some(host_index) = state
             .hosts
@@ -1027,13 +1088,30 @@ impl UsbFsManager {
             if !record.present {
                 record.generation = self.next_connect_generation.fetch_add(1, Ordering::Relaxed);
             }
+            connected_diag.push((
+                stable_id.device_id,
+                snapshot.bus_num,
+                snapshot.device_num,
+                record.generation,
+            ));
             record.host_device_id = device_id;
             record.snapshot = snapshot;
             record.present = true;
             record.openable = openable;
             record.unopened_info = unopened_info;
         }
+        #[cfg(feature = "usb-keyboard-console")]
+        self.mark_device_change(devices_changed);
         drop(state);
+        #[cfg(feature = "usb-keyboard-console")]
+        self.notify_device_change(devices_changed);
+
+        if source == "initial" || !connected_diag.is_empty() || !disconnected_ids.is_empty() {
+            error!(
+                "kbd-diag: usb probe={source} bus={bus_num} \
+                 connected(id,bus,dev,gen)={connected_diag:?} disconnected={disconnected_ids:?}"
+            );
+        }
 
         for live_device in disconnected_devices {
             let mut device = live_device.device.lock();
@@ -1821,7 +1899,7 @@ pub(super) fn initialize_hosts(manager: &UsbFsManager) -> UsbHostInitReport {
         };
         info!("usbfs: host on bus {} initialized", bus_num);
         initialized += 1;
-        manager.apply_probe_results(device_id, bus_num, devices);
+        manager.apply_probe_results(device_id, bus_num, devices, "initial");
         manager.finish_initial_probe(device_id);
     }
 

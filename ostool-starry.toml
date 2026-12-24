@@ -1,0 +1,3 @@
+[system.Custom]
+build_cmd = "true"
+elf_path = "/home/zyc/code/tgoskits/target/riscv64gc-unknown-none-elf/release/starryos"

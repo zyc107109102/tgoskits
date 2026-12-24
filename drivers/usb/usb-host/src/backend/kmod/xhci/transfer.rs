@@ -46,6 +46,11 @@ impl TransferResultHandler {
         }
     }
 
+    /// Removes every completion route registered for `slot_id`.
+    pub fn remove_slot(&self, slot_id: u8) {
+        self.inner.lock().retain(|id, _| id.slot_id != slot_id);
+    }
+
     /// Atomically replaces all completion routes participating in one endpoint
     /// configuration transaction.
     pub fn replace_queues(

@@ -1,7 +1,9 @@
 use alloc::vec::Vec;
 
 use dma_api::{CoherentArray, CoherentBox, ContiguousArray, DmaDirection};
-use xhci::context::{Device32Byte, Device64Byte, Input32Byte, Input64Byte, InputHandler};
+use xhci::context::{
+    Device32Byte, Device64Byte, DeviceHandler, Input32Byte, Input64Byte, InputHandler,
+};
 
 use super::SlotId;
 use crate::{err::*, osal::Kernel};
@@ -92,6 +94,37 @@ impl ContextData {
         .as_u64()
     }
 
+    /// Copies the output Slot Context into the input Slot Context.
+    ///
+    /// Linux (`xhci_slot_copy`) and U-Boot do this before every Configure
+    /// Endpoint so the command starts from the controller's current slot state
+    /// instead of a stale input buffer.
+    pub fn copy_out_slot_to_input(&mut self) {
+        fn copy(out: &dyn DeviceHandler, input: &mut dyn InputHandler) {
+            let source = out.slot();
+            let source: &[u32] = source.as_ref();
+            let length = source.len();
+            let source = source.to_vec();
+            let target = input.device_mut().slot_mut();
+            let target: &mut [u32] = target.as_mut();
+            target[..length].copy_from_slice(&source);
+        }
+        match self {
+            ContextData::Context32(ctx) => {
+                let out = ctx.out.read_cpu();
+                let mut input = ctx.input.read_cpu();
+                copy(&out, &mut input);
+                ctx.input.write_cpu(input);
+            }
+            ContextData::Context64(ctx) => {
+                let out = ctx.out.read_cpu();
+                let mut input = ctx.input.read_cpu();
+                copy(&out, &mut input);
+                ctx.input.write_cpu(input);
+            }
+        }
+    }
+
     pub fn perper_change(&mut self) {
         self.with_input(|input| {
             let control_context = input.control_mut();
@@ -121,6 +154,13 @@ impl DeviceContextList {
         let ctx = ContextData::new(is_64, dma)?;
         self.dcbaa.set_cpu(slot_id.as_usize(), ctx.dcbaa());
         Ok(ctx)
+    }
+
+    /// Clears the Device Context Base Address Array entry of a disabled slot.
+    pub fn clear_ctx(&mut self, slot_id: SlotId) {
+        if slot_id.as_usize() <= self.max_slots {
+            self.dcbaa.set_cpu(slot_id.as_usize(), 0);
+        }
     }
 
     pub(crate) fn bus_addr(&self) -> u64 {

@@ -208,9 +208,39 @@ impl Xhci {
 
     async fn new_device(&mut self, info: DeviceAddressInfo) -> Result<Box<dyn DeviceOp>> {
         let mut device = Device::new(self).await?;
-        device.init(self, &info).await?;
+        if let Err(err) = device.init(self, &info).await {
+            let slot_id = SlotId::from(device.id() as u8);
+            // Disable the slot while its device context is still valid, as
+            // Linux does: the xHC may reference the context while disabling.
+            self.release_device_slot(slot_id).await;
+            drop(device);
+            return Err(err);
+        }
 
         Ok(Box::new(device))
+    }
+
+    async fn release_device_slot(&mut self, slot_id: SlotId) {
+        self.transfer_result_handler.remove_slot(slot_id.as_u8());
+        let status = self.reg.read().operational.usbsts.read_volatile();
+        if status.hc_halted() || status.controller_not_ready() || status.host_controller_error() {
+            warn!(
+                "skip disabling slot {}: controller is not running",
+                slot_id.as_u8()
+            );
+            return;
+        }
+        let command = command::Allowed::DisableSlot(
+            *command::DisableSlot::default().set_slot_id(slot_id.as_u8()),
+        );
+        match self.cmd_request(command).await {
+            Ok(_) => {
+                if let Some(ctx) = self.dev_ctx.as_mut() {
+                    ctx.clear_ctx(slot_id);
+                }
+            }
+            Err(err) => warn!("failed to disable slot {}: {err:?}", slot_id.as_u8()),
+        }
     }
 
     async fn init_ext_caps(&mut self) -> Result {

@@ -1,0 +1,40 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+    fragment@0 {
+        target-path = "/";
+
+        __overlay__ {
+            reserved-memory {
+                #address-cells = <2>;
+                #size-cells = <2>;
+
+                framebuffer@ff000000 {
+                    reg = <0x0 0xff000000 0x0 0x007e9000>;
+                };
+            };
+        };
+    };
+
+    fragment@1 {
+        target-path = "/chosen";
+
+        __overlay__ {
+            // Standard Linux simple-framebuffer description for the scanout
+            // U-Boot leaves configured. The reg covers exactly the reserved
+            // framebuffer region; stride is 1920 * 4 bytes for 1080p x8r8g8b8.
+            #address-cells = <2>;
+            #size-cells = <2>;
+            framebuffer@ff000000 {
+                compatible = "simple-framebuffer";
+                reg = <0x0 0xff000000 0x0 0x007e9000>;
+                width = <1920>;
+                height = <1080>;
+                stride = <7680>;
+                format = "x8r8g8b8";
+                status = "okay";
+            };
+        };
+    };
+};

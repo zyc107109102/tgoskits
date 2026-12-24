@@ -29,9 +29,15 @@ const AX_HAL_FEATURE_PROFILES: &[PackageFeatureProfile] = &[PackageFeatureProfil
 
 const AX_DRIVER_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+rtc+serial+starfive-jh7110-dwmmc",
+        name: "host-test+rtc+serial+starfive-jh7110-dwmmc+display",
         no_default_features: false,
-        features: &["host-test", "rtc", "serial", "starfive-jh7110-dwmmc"],
+        features: &[
+            "host-test",
+            "rtc",
+            "serial",
+            "starfive-jh7110-dwmmc",
+            "display",
+        ],
     },
     PackageFeatureProfile {
         name: "pci-fdt-irq-capability",

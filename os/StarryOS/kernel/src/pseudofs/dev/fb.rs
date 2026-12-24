@@ -1,5 +1,8 @@
 use alloc::sync::Arc;
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use ax_display::PixelFormat;
 use ax_gpu::MappableBacking;
@@ -81,10 +84,44 @@ struct FixScreenInfo {
     pub _padding2: u16,     // Explicit tail bytes in the 64-bit ABI
 }
 
-async fn refresh_task() {
+/// Shared fb0 refresh bookkeeping. `mappings` counts live `shared_mapping`
+/// leases (which outlive the opening file descriptor), and `dirty` records a
+/// successful kernel write so a write followed by an immediate close still
+/// presents on the next tick.
+struct RefreshState {
+    mappings: AtomicUsize,
+    dirty: AtomicBool,
+}
+
+/// Keeps the refresh task aware of a live fb0 mapping. The lease rides the
+/// VMA retainer and only drops when the final mapping copy goes away, so an
+/// mmap remains refreshed after its fd is closed.
+struct FbMappingLease {
+    /// Keeps the mapping backing alive for the lease's lifetime only.
+    _mapping: Arc<MappableBacking>,
+    state: Arc<RefreshState>,
+}
+
+impl Drop for FbMappingLease {
+    fn drop(&mut self) {
+        self.state.mappings.fetch_sub(1, Ordering::AcqRel);
+        // Queue one final present: a last write through the mapping followed
+        // immediately by munmap must still reach the screen.
+        self.state.dirty.store(true, Ordering::Release);
+    }
+}
+
+async fn refresh_task(state: Arc<RefreshState>) {
     let delay = core::time::Duration::from_secs_f32(1. / 60.);
     loop {
-        if ax_display::framebuffer_flush().is_err() {
+        // Legacy fbdev clients rely on this periodic present when they write
+        // through an mmap without an explicit sync; the mapping lease keeps
+        // that alive past fd close. A kernel write raises `dirty` once so a
+        // write-then-close sequence still flushes even with no mapping.
+        let mapped = state.mappings.load(Ordering::Acquire) > 0;
+        let dirty = state.dirty.swap(false, Ordering::AcqRel);
+        if (mapped || dirty) && ax_display::framebuffer_flush().is_err() {
+            state.dirty.store(true, Ordering::Release);
             warn!("Failed to refresh framebuffer");
         }
         crate::task::future::sleep(delay).await;
@@ -93,15 +130,21 @@ async fn refresh_task() {
 
 pub struct FrameBuffer {
     mapping: Arc<MappableBacking>,
+    state: Arc<RefreshState>,
 }
 impl FrameBuffer {
     pub fn new() -> Self {
+        let state = Arc::new(RefreshState {
+            mappings: AtomicUsize::new(0),
+            dirty: AtomicBool::new(false),
+        });
+        let task_state = state.clone();
         crate::task::kernel_thread_builder("fb-refresh".into())
-            .spawn(|| crate::task::future::block_on(refresh_task()))
+            .spawn(move || crate::task::future::block_on(refresh_task(task_state)))
             .expect("failed to spawn kernel thread");
         let mapping = ax_display::framebuffer_mapping()
             .expect("display backing must exist when /dev/fb0 is registered");
-        Self { mapping }
+        Self { mapping, state }
     }
 }
 impl DeviceDriver for FrameBuffer {
@@ -112,12 +155,19 @@ impl DeviceDriver for FrameBuffer {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        self.mapping
+        let written = self
+            .mapping
             .write_at(buf, off)
             .map_err(|error| match error {
                 ax_gpu::rdif_gpu::GpuError::InvalidArgument => VfsError::StorageFull,
                 _ => VfsError::Io,
-            })
+            })?;
+        if written != 0 {
+            // Persist the request until the refresh task completes a present,
+            // so an fd closed immediately after write still reaches the screen.
+            self.state.dirty.store(true, Ordering::Release);
+        }
+        Ok(written)
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -233,7 +283,11 @@ impl DeviceDriver for FrameBuffer {
         if end > self.mapping.physical().size() as u64 {
             return None;
         }
-        let retainer: Arc<dyn Any + Send + Sync> = self.mapping.clone();
+        self.state.mappings.fetch_add(1, Ordering::AcqRel);
+        let retainer: Arc<dyn Any + Send + Sync> = Arc::new(FbMappingLease {
+            _mapping: self.mapping.clone(),
+            state: self.state.clone(),
+        });
         Some(SharedMapping::linear(
             self.mapping.physical(),
             Some(retainer),

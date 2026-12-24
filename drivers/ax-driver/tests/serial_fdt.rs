@@ -1,6 +1,6 @@
 #![cfg(feature = "serial")]
 
-mod common;
+pub mod common;
 
 use core::ptr::NonNull;
 

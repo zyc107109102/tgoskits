@@ -296,6 +296,7 @@ crab-usb = { version = "0.12", path = "drivers/usb/usb-host" }
 usb-if = { version = "0.8", path = "drivers/usb/usb-if" }
 uvc-if = { version = "0.1", path = "drivers/usb/uvc-if" }
 usb-serial = { version = "0.1", path = "drivers/usb/usb-serial" }
+usb-keyboard = { version = "0.1", path = "drivers/usb/usb-device/hid/keyboard" }
 ax-media = { version = "0.1", path = "drivers/media/ax-media" }
 media-uvc = { version = "0.1", path = "drivers/media/uvc" }
 dwmmc-host = { version = "0.4", path = "drivers/blk/dwmmc-host", default-features = false }

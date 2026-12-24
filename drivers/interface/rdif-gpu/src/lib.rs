@@ -37,6 +37,18 @@ pub unsafe trait Backing: Send + Sync {
     fn sync_for_device(&self, range: Range<usize>) -> Result<(), GpuError>;
     fn sync_for_cpu(&self, range: Range<usize>) -> Result<(), GpuError>;
 
+    /// Copies bytes out of the allocation without exposing a CPU reference.
+    ///
+    /// This is the read-side counterpart of [`Backing::with_cpu_bytes`]: it
+    /// never manufactures a Rust slice over the storage, so callers that only
+    /// consume pixels (scanout mirroring, GEM dumb reads) need no unsafe and
+    /// cannot create aliasing references. The caller remains responsible for
+    /// ordering device writes before the read. The default reports
+    /// [`GpuError::Unsupported`] for backings with no CPU-readable storage.
+    fn read_at(&self, _output: &mut [u8], _offset: usize) -> Result<usize, GpuError> {
+        Err(GpuError::Unsupported)
+    }
+
     /// Provide exclusive CPU access to a mappable allocation.
     ///
     /// # Safety

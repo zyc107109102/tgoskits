@@ -1,6 +1,6 @@
 #![cfg(feature = "starfive-soc")]
 
-mod common;
+pub mod common;
 
 use core::ptr::NonNull;
 

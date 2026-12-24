@@ -19,6 +19,8 @@ use kdrm_core::{
         drm_atomic_helper_connector_destroy_state, drm_atomic_helper_connector_duplicate_state,
         drm_atomic_helper_connector_reset,
     },
+    drm_client_types::{DrmClientDev, DrmClientFuncs},
+    drm_client_upstream::{drm_client_init, drm_client_register},
     drm_connector_types::{DrmConnector, DrmConnectorFuncs},
     drm_connector_upstream::{drm_connector_cleanup, drm_connector_init},
     drm_device_types::DrmDevice,
@@ -37,10 +39,15 @@ use kdrm_core::{
     uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL,
 };
 
-use crate::backend::{fence, gem, kms, virtgpu};
+use crate::{
+    backend::{fence, gem, kms, virtgpu},
+    has_virtgpu_extension,
+};
 
-const DRIVER_NAME: &[u8] = b"virtio_gpu\0";
-const DRIVER_DESC: &[u8] = b"VirtIO GPU\0";
+const VIRTGPU_DRIVER_NAME: &[u8] = b"virtio_gpu\0";
+const VIRTGPU_DRIVER_DESC: &[u8] = b"VirtIO GPU\0";
+const SIMPLE_DRIVER_NAME: &[u8] = b"simpledrm\0";
+const SIMPLE_DRIVER_DESC: &[u8] = b"Simple framebuffer\0";
 const MIN_MODE: u32 = 32;
 const MAX_MODE: u32 = 8192;
 const DRIVER_GEM: u32 = 1 << 0;
@@ -74,7 +81,7 @@ fn dma_device_token() -> *mut c_void {
 fn direct_device_registered(dev: *mut c_void) -> bool {
     !dev.is_null()
         && dev == dma_device_token()
-        && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
+        && ax_gpu::has_gpu()
         && ax_gpu::capabilities()
             .is_some_and(|caps| caps.dma_domain == ax_gpu::rdif_gpu::DmaDomainId::Direct)
 }
@@ -145,7 +152,7 @@ fn unmap_direct_dma(
 fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
     !dev.is_null()
         && dev == dma_device_token()
-        && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
+        && ax_gpu::has_gpu()
         && ax_gpu::capabilities()
             .is_some_and(|caps| caps.dma_domain != ax_gpu::rdif_gpu::DmaDomainId::Direct)
 }
@@ -161,6 +168,10 @@ pub(crate) struct DriverPrivate {
     pub(crate) pipe: UnsafeCell<DrmSimpleDisplayPipe>,
     pub(crate) crtc_helper: UnsafeCell<DrmCrtcHelperFuncs>,
     pub(crate) connector: UnsafeCell<DrmConnector>,
+    /// In-kernel DRM client that restores the boot framebuffer when the last
+    /// DRM file closes. Mirrors Linux's fbdev client restore hook; it is the
+    /// only client in `dev.clientlist`, so `drm_lastclose` reaches it directly.
+    client: UnsafeCell<DrmClientDev>,
 }
 
 // SAFETY: `pipe` and `connector` are initialized before the device is
@@ -177,10 +188,45 @@ struct SyncDriver(DrmDriver);
 // strings/tables. The DRM core reads it concurrently but never mutates it.
 unsafe impl Sync for SyncDriver {}
 
-static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
-    load: None,
+/// The VirtIO GPU driver table: Linux's exact `virtio_gpu` identity plus the
+/// VirtGPU private ioctl extension, per-open context hooks and render node.
+static VIRTGPU_DRIVER: SyncDriver = SyncDriver(DrmDriver {
+    name: VIRTGPU_DRIVER_NAME.as_ptr() as *mut c_char,
+    desc: VIRTGPU_DRIVER_DESC.as_ptr() as *mut c_char,
+    driver_features: DRIVER_GEM
+        | DRIVER_MODESET
+        | DRIVER_RENDER
+        | DRIVER_ATOMIC
+        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
+        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
+    ioctls: virtgpu::IOCTLS.as_ptr() as *mut _,
+    num_ioctls: virtgpu::IOCTLS.len() as i32,
     open: Some(virtgpu::open),
     postclose: Some(virtgpu::postclose),
+    ..GENERIC_DRIVER_FIELDS
+});
+
+/// The generic driver table for non-VirtGPU RDIF display backends (for
+/// example a firmware simple-framebuffer scanout): no private ioctl table,
+/// no VirtGPU per-open context, no render node, and the `simpledrm` identity
+/// userspace expects from a firmware framebuffer KMS device.
+static SIMPLE_DRIVER: SyncDriver = SyncDriver(DrmDriver {
+    name: SIMPLE_DRIVER_NAME.as_ptr() as *mut c_char,
+    desc: SIMPLE_DRIVER_DESC.as_ptr() as *mut c_char,
+    driver_features: DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
+    ioctls: ptr::null_mut(),
+    num_ioctls: 0,
+    ..GENERIC_DRIVER_FIELDS
+});
+
+/// Driver fields shared by every registered backend: the KMS/GEM callbacks
+/// operate on the same RDIF adapter regardless of the private ioctl surface.
+/// Per-open VirtGPU context hooks (`open`/`postclose`) default to `None` and
+/// are set only by `VIRTGPU_DRIVER`.
+const GENERIC_DRIVER_FIELDS: DrmDriver = DrmDriver {
+    load: None,
+    open: None,
+    postclose: None,
     unload: None,
     release: Some(drm_release),
     master_set: None,
@@ -198,18 +244,42 @@ static DRM_DRIVER: SyncDriver = SyncDriver(DrmDriver {
     major: 0,
     minor: 1,
     patchlevel: 0,
-    name: DRIVER_NAME.as_ptr() as *mut c_char,
-    desc: DRIVER_DESC.as_ptr() as *mut c_char,
-    driver_features: DRIVER_GEM
-        | DRIVER_MODESET
-        | DRIVER_RENDER
-        | DRIVER_ATOMIC
-        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ
-        | kdrm_core::drm_ioctl_upstream::DRIVER_SYNCOBJ_TIMELINE,
-    ioctls: virtgpu::IOCTLS.as_ptr() as *mut _,
-    num_ioctls: virtgpu::IOCTLS.len() as i32,
+    name: ptr::null_mut(),
+    desc: ptr::null_mut(),
+    driver_features: 0,
+    ioctls: ptr::null_mut(),
+    num_ioctls: 0,
     fops: ptr::null_mut(),
+};
+
+struct SyncClientFuncs(DrmClientFuncs);
+
+// SAFETY: The client callback table is immutable static data read by kdrm-core.
+unsafe impl Sync for SyncClientFuncs {}
+
+static CLIENT_FUNCS: SyncClientFuncs = SyncClientFuncs(DrmClientFuncs {
+    owner: ptr::null_mut(),
+    free: None,
+    unregister: None,
+    restore: Some(client_restore),
+    hotplug: None,
+    suspend: None,
+    resume: None,
 });
+
+/// Restores the boot framebuffer when the last DRM file closes. kdrm-core
+/// only calls this from `drm_lastclose()`, after `open_count` reaches zero,
+/// so a still-open secondary DRM client is never preempted.
+///
+/// # Safety
+/// `_client` must be the live `DrmClientDev` registered by [`init`].
+unsafe extern "C" fn client_restore(_client: *mut DrmClientDev, _force: bool) -> i32 {
+    match ax_gpu::restore_default_scanout() {
+        Ok(()) => 0,
+        Err(ax_gpu::rdif_display::DisplayError::NotAvailable) => -drm_kapi::config::ENODEV,
+        Err(_) => -drm_kapi::config::EIO,
+    }
+}
 
 static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
     fb_create: Some(kms::fb_create),
@@ -318,9 +388,17 @@ impl DeviceOwner {
         unsafe { minor.as_ref() }.map(|minor| minor.index as u32)
     }
 
-    /// DRM minor selected by the core for the render node.
+    /// DRM minor selected by the core for the render node. Drivers without
+    /// the `DRIVER_RENDER` feature (the generic simpledrm surface) own no
+    /// render node, so no renderD* node is published for them.
     pub fn render_minor_index(&self) -> Option<u32> {
         if self.drm.is_null() {
+            return None;
+        }
+        // SAFETY: `self.drm` is kept alive by this owner and core release is
+        // prevented until this owner drops.
+        let driver = unsafe { (*self.drm).driver.as_ref() };
+        if !driver.is_some_and(|driver| driver.driver_features & DRIVER_RENDER != 0) {
             return None;
         }
         // SAFETY: `self.drm` is kept alive by this owner and core release is
@@ -359,10 +437,14 @@ pub(crate) fn init() -> Result<(), i32> {
     if DEVICE.is_inited() || !ax_gpu::has_gpu() || !ax_gpu::has_display_controller() {
         return Ok(());
     }
-    let identity = ax_gpu::identity().ok_or(-drm_kapi::config::ENODEV)?;
-    if identity.driver_name != "virtio_gpu" {
-        return Ok(());
-    }
+    // Select the driver table once, from the bound GPU's identity: only the
+    // VirtIO GPU adapter publishes the VirtGPU private ioctl extension and
+    // render node; every other backend gets the generic KMS surface.
+    let driver = if has_virtgpu_extension() {
+        &VIRTGPU_DRIVER.0
+    } else {
+        &SIMPLE_DRIVER.0
+    };
     let output = first_connected_output().ok_or(-drm_kapi::config::ENODEV)?;
     // The KAPI map/unmap provider is device-scoped by this opaque token; it
     // never infers a DMA device from a null parent pointer.
@@ -381,10 +463,12 @@ pub(crate) fn init() -> Result<(), i32> {
         crtc_helper: UnsafeCell::new(unsafe { core::mem::zeroed() }),
         // SAFETY: The connector record follows the same C zero-init contract before `drm_connector_init`.
         connector: UnsafeCell::new(unsafe { core::mem::zeroed() }),
+        // SAFETY: The DRM client record follows the same C zero-init contract before `drm_client_init`.
+        client: UnsafeCell::new(unsafe { core::mem::zeroed() }),
     });
 
-    // SAFETY: `DRM_DRIVER.0` is a valid static driver table, and `dma_device_token()` provides a stable non-null device token.
-    let drm = unsafe { drm_dev_alloc(&DRM_DRIVER.0, dma_device_token()) };
+    // SAFETY: `driver` is a valid static driver table, and `dma_device_token()` provides a stable non-null device token.
+    let drm = unsafe { drm_dev_alloc(driver, dma_device_token()) };
     if drm.is_null() {
         return Err(-drm_kapi::config::ENOMEM);
     }
@@ -427,6 +511,33 @@ pub(crate) fn init() -> Result<(), i32> {
     }
     // SAFETY: `drm` is registered and `init_drm_device` initialized the connector.
     unsafe { probe_initial_modes(drm, private.connector.get()) };
+
+    // Register the in-kernel restore client (Linux's fbdev client role): its
+    // restore callback runs from `drm_lastclose()` only once the last DRM file
+    // closes, returning the output to the boot framebuffer without preempting
+    // any still-open client.
+    // SAFETY: `drm` is a registered device, `private.client` has stable
+    // storage for the device lifetime, and `CLIENT_FUNCS.0` is a valid static
+    // callback table.
+    let client_init = unsafe {
+        drm_client_init(
+            drm,
+            private.client.get(),
+            c"fbdev".as_ptr(),
+            ptr::addr_of!(CLIENT_FUNCS.0),
+        )
+    };
+    if client_init != 0 {
+        // SAFETY: `drm` was registered above and must be unregistered and
+        // released on failure before the device is published.
+        unsafe {
+            drm_dev_unregister(drm);
+            drm_dev_put(drm);
+        }
+        return Err(client_init);
+    }
+    // SAFETY: `private.client` was initialized by `drm_client_init` just above.
+    unsafe { drm_client_register(private.client.get()) };
 
     DEVICE.init_once(Arc::new(DeviceOwner {
         drm,

@@ -174,6 +174,8 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     {
         ax_mm::init_memory_management();
         ax_hal::trap::set_page_fault_handler(runtime_page_fault_handler);
+        #[cfg(feature = "fml13v03-dma")]
+        crate::fml13v03_dma::init();
     }
     initialize_scheduler_before_platform(
         || crate::thread::initialize_primary(cpu_id),
@@ -245,6 +247,8 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
     {
         crate::devices::init_gpu();
         crate::gpu_irq_work::start();
+        #[cfg(feature = "framebuffer-console")]
+        crate::framebuffer_console::start();
     }
 
     #[cfg(feature = "input")]

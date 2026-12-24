@@ -286,7 +286,6 @@ impl Device {
                     );
                 }
             }
-
             slot_context.set_tt_think_time(0);
             slot_context.set_interrupter_target(0);
             // 转换为 xHCI Slot Context 速度值
@@ -506,7 +505,6 @@ impl Device {
                 .await?;
             return Err(err);
         }
-
         let set_interface_result = self
             .control_endpoint_mut()
             .control_out(
@@ -714,6 +712,7 @@ impl Device {
         add_descriptors: &[EndpointDescriptor],
         endpoints: &BTreeMap<u8, EndpointHandle>,
     ) {
+        self.ctx.copy_out_slot_to_input();
         self.ctx.perper_change();
         let drop_dcis = drop_descriptors
             .iter()
@@ -780,6 +779,8 @@ impl Device {
             });
         }
 
+        // xHCI 6.2.2: Context Entries is the DCI of the highest valid endpoint
+        // context (EP0 is DCI 1).
         let max_dci = self
             .eps
             .keys()
@@ -787,12 +788,8 @@ impl Device {
             .chain(add_descriptors.iter().map(EndpointDescriptor::dci))
             .max()
             .unwrap_or(1);
-        self.ctx.with_input(|input| {
-            input
-                .device_mut()
-                .slot_mut()
-                .set_context_entries(max_dci + 1)
-        });
+        self.ctx
+            .with_input(|input| input.device_mut().slot_mut().set_context_entries(max_dci));
         mb();
     }
 
@@ -997,10 +994,15 @@ impl Device {
             params.tt_think_time_ns,
         );
 
+        self.ctx.copy_out_slot_to_input();
         self.ctx.perper_change();
         // 2. 设置 Slot Context Hub 参数
         self.ctx.with_input(|input| {
             let slot_ctx = input.device_mut().slot_mut();
+            // The input Slot Context must leave Slot State and Device Address
+            // at zero (xHCI 6.2.2), as Linux and U-Boot do before updating a
+            // hub's slot context with Configure Endpoint.
+            slot_ctx.as_mut()[3] = 0;
 
             // 设置 Hub 标志
             slot_ctx.set_hub();
@@ -1037,7 +1039,11 @@ impl Device {
             }
         });
 
-        self.evaluate().await?;
+        // Evaluate Context only updates latency, interval and TRB-length
+        // fields. The Hub flag, Number of Ports and TT fields above are Slot
+        // Context payload that only Configure Endpoint applies, as in the
+        // Linux and U-Boot hub update paths.
+        self.configure_endpoint().await?;
         Ok(())
     }
 }

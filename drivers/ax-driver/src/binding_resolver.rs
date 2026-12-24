@@ -4,6 +4,7 @@ use alloc::{format, vec::Vec};
     test,
     feature = "ahci-fdt",
     feature = "cv181x-sdhci",
+    feature = "display",
     feature = "jpeg",
     feature = "k230-sdhci",
     feature = "net",
@@ -18,7 +19,8 @@ use alloc::{format, vec::Vec};
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 use dma_api::DmaCoherency;
 use rdrive::{
@@ -47,7 +49,8 @@ use crate::{BindingInfo, BindingIrq};
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     let mut node = info.node;
@@ -83,7 +86,8 @@ pub(crate) fn dma_coherency_from_fdt(info: &FdtInfo<'_>) -> DmaCoherency {
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 fn next_dma_parent<'a>(
     info: &FdtInfo<'a>,
@@ -127,7 +131,8 @@ fn next_dma_parent<'a>(
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 fn dma_mem_interconnect_phandle<'a>(
     mut names: impl Iterator<Item = &'a str>,
@@ -152,6 +157,7 @@ fn dma_mem_interconnect_phandle<'a>(
     test,
     feature = "ahci-fdt",
     feature = "cv181x-sdhci",
+    feature = "display",
     feature = "jpeg",
     feature = "k230-sdhci",
     feature = "net",
@@ -166,7 +172,8 @@ fn dma_mem_interconnect_phandle<'a>(
     feature = "sg2002-dwc2",
     feature = "starfive-jh7110-dwmmc",
     feature = "virtio-blk",
-    feature = "xhci-mmio"
+    feature = "xhci-mmio",
+    feature = "eswin-dwc3-xhci"
 ))]
 pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
     if cfg!(target_arch = "aarch64") {

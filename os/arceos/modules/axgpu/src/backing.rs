@@ -91,6 +91,10 @@ unsafe impl Backing for DmaFramebuffer {
         Ok(())
     }
 
+    fn read_at(&self, output: &mut [u8], offset: usize) -> Result<usize, GpuError> {
+        Ok(self.read_at(output, offset))
+    }
+
     unsafe fn with_cpu_bytes(&self, access: &mut dyn FnMut(&mut [u8])) -> Result<(), GpuError> {
         let mut bytes = self.bytes.lock();
         bytes.complete_for_cpu(0..self.len);
@@ -105,7 +109,8 @@ unsafe impl Backing for DmaFramebuffer {
 
 impl DmaFramebuffer {
     /// Copies from DMA memory without manufacturing a Rust reference to it.
-    /// The caller serializes GPU commands through the outer runtime lock.
+    /// The caller serializes GPU commands through the outer runtime lock and
+    /// must complete device writes for the range before reading it.
     pub(crate) fn read_at(&self, output: &mut [u8], offset: usize) -> usize {
         if output.is_empty() || offset >= self.len {
             return 0;
