@@ -10,6 +10,7 @@ use anyhow::{Context, ensure};
 use ostool::board::config::BoardRunConfig;
 
 use super::{StarryBoardTestGroup, board_assets::PreparedBoardSessionAssets};
+use crate::execution::qemu::BoardBusyboxInput;
 
 pub(super) struct PreparedBoardCase {
     pub(super) label: String,
@@ -17,6 +18,7 @@ pub(super) struct PreparedBoardCase {
     pub(super) config: BoardRunConfig,
     pub(super) config_path: PathBuf,
     pub(super) assets: Option<PreparedBoardSessionAssets>,
+    pub(super) busybox: Option<BoardBusyboxInput>,
 }
 
 pub(super) struct PreparedBoardBatch {
@@ -33,6 +35,7 @@ pub(super) fn append_case(
         batch.build_index == build_index
             && case.group.shared_boot
             && batch.members[0].group.shared_boot
+            && batch.members[0].busybox == case.busybox
             && compatible(&batch.members[0].config, &case.config)
     }) {
         batch.members.push(case);
@@ -235,6 +238,7 @@ mod tests {
                 config,
                 config_path: PathBuf::from(format!("{name}.toml")),
                 assets: None,
+                busybox: None,
             }
         };
         let mut batches = Vec::new();
@@ -298,6 +302,7 @@ mod tests {
             config,
             config_path: PathBuf::from(format!("{name}.toml")),
             assets: None,
+            busybox: None,
         };
         let mut leader = config("run-workflow", "WORKFLOW_OK");
         leader.timeout = Some(12);
@@ -343,6 +348,60 @@ mod tests {
         );
         append_case(&mut reversed, 0, make_case("leader", leader));
         assert_eq!(reversed.len(), 2);
+    }
+
+    #[test]
+    fn shared_boot_requires_identical_busybox_initramfs_inputs() {
+        let make_case = |name: &str, busybox: Option<BoardBusyboxInput>| PreparedBoardCase {
+            label: name.into(),
+            group: StarryBoardTestGroup {
+                name: name.into(),
+                board_name: "fixture".into(),
+                arch: "aarch64".into(),
+                target: "aarch64-unknown-none-softfloat".into(),
+                build_config_path: PathBuf::from("build.toml"),
+                build_input: crate::build::load_config_input(Path::new("."), None, None).unwrap(),
+                board_test_config_path: PathBuf::from(format!("{name}.toml")),
+                required_env: Vec::new(),
+                shared_boot: true,
+            },
+            config: config(name, "OK"),
+            config_path: PathBuf::from(format!("{name}.toml")),
+            assets: None,
+            busybox,
+        };
+        let input = |init: &[u8], applets: &[&str]| {
+            Some(BoardBusyboxInput {
+                init: init.to_vec(),
+                applets: applets.iter().map(|applet| applet.to_string()).collect(),
+            })
+        };
+        let mut batches = Vec::new();
+        append_case(
+            &mut batches,
+            0,
+            make_case("one", input(b"#!/bin/sh\necho A\n", &["sh", "cat"])),
+        );
+        append_case(
+            &mut batches,
+            0,
+            make_case("two", input(b"#!/bin/sh\necho A\n", &["sh", "cat"])),
+        );
+        assert_eq!(batches.len(), 1);
+        append_case(
+            &mut batches,
+            0,
+            make_case("three", input(b"#!/bin/sh\necho B\n", &["sh", "cat"])),
+        );
+        assert_eq!(batches.len(), 2);
+        append_case(
+            &mut batches,
+            0,
+            make_case("four", input(b"#!/bin/sh\necho A\n", &["sh"])),
+        );
+        assert_eq!(batches.len(), 3);
+        append_case(&mut batches, 0, make_case("five", None));
+        assert_eq!(batches.len(), 4);
     }
 
     #[test]

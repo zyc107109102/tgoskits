@@ -1,5 +1,6 @@
 //! LoongArch platform integration for CPU-local and external interrupt domains.
 
+use irq_framework::{CpuMask, IrqLineState};
 use loongArch64::iocsr::{iocsr_read_w, iocsr_write_w};
 use rdif_intc::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
 
@@ -26,6 +27,37 @@ const IOCSR_IPI_SEND: usize = 0x1040;
 const EIOINTC_IRQ: usize = 3;
 const IPI_IRQ: usize = 12;
 
+/// Physical core that receives every LoongArch external interrupt. The
+/// EIOINTC and LIOINTC drivers program their fixed routes for physical core
+/// 0; logical CPU numbering must come from someboot's CPU identity map.
+const EXTERNAL_FIXED_PHYSICAL_CORE: usize = 0;
+
+fn external_routing_cpu() -> Result<CpuId, IrqError> {
+    let cpu_count = someboot::smp::cpu_count();
+    if cpu_count == 0 {
+        return Err(IrqError::Unsupported);
+    }
+    let cpu =
+        someboot::smp::cpu_id_to_idx(EXTERNAL_FIXED_PHYSICAL_CORE).ok_or(IrqError::Unsupported)?;
+    if cpu >= cpu_count || cpu >= u128::BITS as usize {
+        return Err(IrqError::Unsupported);
+    }
+    if someboot::smp::cpu_idx_to_id(cpu) != Some(EXTERNAL_FIXED_PHYSICAL_CORE) {
+        return Err(IrqError::Unsupported);
+    }
+    Ok(CpuId(cpu))
+}
+
+fn external_reachable_cpus() -> Result<CpuMask, IrqError> {
+    let cpu = external_routing_cpu()?;
+    let mut mask = CpuMask::empty();
+    mask.insert(cpu);
+    if !mask.contains(cpu) {
+        return Err(IrqError::Unsupported);
+    }
+    Ok(mask)
+}
+
 fn cpu_local_irq(raw: usize) -> IrqId {
     IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(raw as u32))
 }
@@ -45,9 +77,11 @@ fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
 }
 
 fn is_loongarch_external_domain(domain: crate::irq::IrqDomainId) -> bool {
-    crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::LoongArchPchPic)
-        || crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::LoongArchEioIntc)
-        || crate::irq::domain_is_kind(domain, crate::irq::IrqDomainKind::LoongArchLioIntc)
+    // Each controller runtime is a frozen OnceLock singleton published during
+    // its unique probe; ownership needs no repeat of the shared domain table.
+    pch_pic::domain() == Some(domain)
+        || eiointc::domain() == Some(domain)
+        || liointc::domain() == Some(domain)
 }
 
 fn ack_pending_ipi() -> u32 {
@@ -124,9 +158,9 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
 
-        if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::LoongArchPchPic) {
+        if pch_pic::domain() == Some(irq.domain) {
             pch_pic::set_irq_enabled(irq, enable)
-        } else if is_loongarch_external_domain(irq.domain) {
+        } else if eiointc::domain() == Some(irq.domain) || liointc::domain() == Some(irq.domain) {
             crate::irq::set_controller_irq_enabled(irq, enable)
         } else {
             Err(IrqError::InvalidIrq)
@@ -140,15 +174,47 @@ impl PlatOp for Plat {
         if !is_loongarch_external_domain(irq.domain) {
             return Err(IrqError::InvalidIrq);
         }
-        // The EIOINTC driver routes every external vector group to CPU0
-        // (`REG_ROUTE` bytes select bit 0), and LIOINTC only exposes CPU0 as
-        // its route bit. CPU0 is therefore the controller's actual single
-        // destination, not a silently accepted arbitrary target. `Any` means
-        // "keep that fixed set"; any other CPU is reported unsupported.
+        crate::irq::validate_controller_irq(irq)?;
+        let target = external_routing_cpu()?;
+        // EIOINTC routes every external vector to physical core 0 and
+        // LIOINTC only exposes that core; PCH-PIC inherits the same route
+        // through its EIO parent. Only the converted logical target is
+        // provable, and `Any` is not a route this controller can program.
         match affinity {
-            crate::irq::IrqAffinity::Any | crate::irq::IrqAffinity::Fixed(CpuId(0)) => Ok(()),
-            crate::irq::IrqAffinity::Fixed(_) => Err(IrqError::Unsupported),
+            crate::irq::IrqAffinity::Fixed(cpu) if cpu == target => Ok(()),
+            crate::irq::IrqAffinity::Fixed(_) => Err(IrqError::InvalidCpu),
+            crate::irq::IrqAffinity::Any => Err(IrqError::Unsupported),
         }
+    }
+
+    fn irq_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        let enabled = if pch_pic::domain() == Some(irq.domain) {
+            pch_pic::line_enabled(irq)?
+        } else if eiointc::domain() == Some(irq.domain) {
+            eiointc::line_enabled(irq)?
+        } else if liointc::domain() == Some(irq.domain) {
+            liointc::line_enabled(irq)?
+        } else {
+            return Err(IrqError::InvalidIrq);
+        };
+        Ok(IrqLineState {
+            affinity: crate::irq::IrqAffinity::Fixed(external_routing_cpu()?),
+            enabled,
+        })
+    }
+
+    fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if !is_loongarch_external_domain(irq.domain) {
+            return Err(IrqError::InvalidIrq);
+        }
+        crate::irq::validate_controller_irq(irq)?;
+        external_reachable_cpus()
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {
@@ -239,13 +305,17 @@ impl PlatOp for Plat {
 
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
         match source {
-            IrqSource::ControllerLine { domain, hwirq } if is_loongarch_external_domain(domain) => {
-                Ok(IrqId::new(domain, hwirq))
-            }
             IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
                 checked_cpu_local_irq(hwirq)
             }
-            IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
+            IrqSource::ControllerLine { domain, hwirq } => {
+                if !is_loongarch_external_domain(domain) {
+                    return Err(IrqError::InvalidIrq);
+                }
+                let irq = IrqId::new(domain, hwirq);
+                crate::irq::validate_controller_irq(irq)?;
+                Ok(irq)
+            }
             IrqSource::AcpiGsi(gsi) => resolve_acpi_gsi(gsi),
             IrqSource::AcpiGsiRoute(route) => resolve_acpi_route(route_to_rdif(route)),
         }

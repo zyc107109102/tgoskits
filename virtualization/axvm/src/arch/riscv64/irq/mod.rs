@@ -40,6 +40,8 @@ use crate::{
     services::{RunSignals, SignalError},
 };
 
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) mod host_test;
 mod physical;
 
 /// Run-bound vCPU wake target captured for one execution period.

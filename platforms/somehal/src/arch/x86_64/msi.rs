@@ -1,6 +1,6 @@
 use alloc::{collections::BTreeMap, vec::Vec};
 
-use irq_framework::{HwIrq, IrqAffinity, IrqError, IrqId};
+use irq_framework::{CpuMask, HwIrq, IrqAffinity, IrqError, IrqId, IrqLineState};
 use rdif_msi::{
     Interface, Msi, MsiAllocation, MsiEventId, MsiMessage, MsiProviderId, MsiRequest, MsiVector,
     MsiVectorIndex,
@@ -19,6 +19,7 @@ const MSI_VECTOR_END: u8 = 0xf2;
 struct MsiRoute {
     leaf_irq: IrqId,
     destination: u8,
+    endpoint_enabled: bool,
 }
 
 pub(super) struct X86MsiProvider {
@@ -85,26 +86,74 @@ impl X86MsiProvider {
         Ok((raw, route))
     }
 
+    fn parent_vector(&self, parent_irq: IrqId) -> Result<u8, IrqError> {
+        if parent_irq.domain != self.parent_domain {
+            return Err(IrqError::InvalidIrq);
+        }
+        u8::try_from(parent_irq.hwirq.0).map_err(|_| IrqError::InvalidIrq)
+    }
+
     fn set_parent_affinity(
         &mut self,
         parent_irq: IrqId,
         affinity: crate::irq::IrqAffinity,
     ) -> Result<(), IrqError> {
-        if parent_irq.domain != self.parent_domain {
+        let vector = self.parent_vector(parent_irq)?;
+        let destination = Self::destination(affinity)?;
+        let route = self.routes.get_mut(&vector).ok_or(IrqError::InvalidIrq)?;
+        if route.destination == destination {
+            return Ok(());
+        }
+        if route.endpoint_enabled {
+            // An unmasked MSI-X entry already carries the previous composed
+            // message; changing only the provider destination would report a
+            // migration the device cannot observe.
+            return Err(IrqError::Unsupported);
+        }
+        route.destination = destination;
+        Ok(())
+    }
+
+    /// The x86 MSI controller has no per-line mask register. An unmasked
+    /// MSI-X entry is owned by the PCI endpoint table, so the platform cannot
+    /// claim to mask an active line through this controller.
+    fn set_parent_enabled(&mut self, parent_irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+        let vector = self.parent_vector(parent_irq)?;
+        let route = self.routes.get(&vector).ok_or(IrqError::InvalidIrq)?;
+        if !enabled && route.endpoint_enabled {
+            return Err(IrqError::Unsupported);
+        }
+        Ok(())
+    }
+
+    fn line_state(&self, parent_irq: IrqId) -> Result<IrqLineState, IrqError> {
+        let vector = self.parent_vector(parent_irq)?;
+        let route = self.routes.get(&vector).ok_or(IrqError::InvalidIrq)?;
+        Ok(IrqLineState {
+            affinity: super::apic_affinity_from_destination(route.destination)?,
+            enabled: route.endpoint_enabled,
+        })
+    }
+
+    fn validate_route(&self, parent_irq: IrqId, leaf_irq: IrqId) -> Result<(), IrqError> {
+        let raw = self.parent_vector(parent_irq)?;
+        if !(MSI_VECTOR_START..=MSI_VECTOR_END).contains(&raw)
+            || leaf_irq.domain != self.msix_domain
+        {
             return Err(IrqError::InvalidIrq);
         }
-        let vector = u8::try_from(parent_irq.hwirq.0).map_err(|_| IrqError::InvalidIrq)?;
-        let destination = Self::destination(affinity)?;
-        self.routes
-            .get_mut(&vector)
-            .ok_or(IrqError::InvalidIrq)?
-            .destination = destination;
+        let route = self.routes.get(&raw).ok_or(IrqError::InvalidIrq)?;
+        if route.leaf_irq != leaf_irq {
+            return Err(IrqError::InvalidIrq);
+        }
         Ok(())
     }
 
     fn release_vector(&mut self, vector: &MsiVector) -> Result<(), IrqError> {
         let (raw, _) = self.route_for(vector)?;
-        crate::irq::unmap_irq_route(vector.parent_irq, vector.irq)?;
+        crate::irq::unbind_irq_route(vector.parent_irq, vector.irq, || {
+            self.validate_route(vector.parent_irq, vector.irq)
+        })?;
         IOAPIC_CPU_IF.forget_vector_route(usize::from(raw), vector.parent_irq)?;
         self.routes.remove(&raw);
         Ok(())
@@ -158,20 +207,26 @@ impl Interface for X86MsiProvider {
                 }
             };
             let leaf_irq = IrqId::new(self.msix_domain, HwIrq(leaf_hwirq));
-            if let Err(error) = crate::irq::map_irq_route(parent_irq, leaf_irq) {
+            self.routes.insert(
+                raw,
+                MsiRoute {
+                    leaf_irq,
+                    destination,
+                    endpoint_enabled: false,
+                },
+            );
+            // The PCI layer programs and unmasks this MSI-X vector only after
+            // allocation returns, so no hardware dispatch can use this route.
+            if let Err(error) = crate::irq::bind_irq_route(parent_irq, leaf_irq, || {
+                self.validate_route(parent_irq, leaf_irq)
+            }) {
+                self.routes.remove(&raw);
                 let _ = IOAPIC_CPU_IF.forget_vector_route(usize::from(raw), parent_irq);
                 for vector in vectors.iter().rev() {
                     let _ = self.release_vector(vector);
                 }
                 return Err(error);
             }
-            self.routes.insert(
-                raw,
-                MsiRoute {
-                    leaf_irq,
-                    destination,
-                },
-            );
             vectors.push(MsiVector::with_parent(
                 MsiVectorIndex(index),
                 MsiEventId(u32::from(raw)),
@@ -187,8 +242,13 @@ impl Interface for X86MsiProvider {
         Ok(msi_message(raw, route.destination))
     }
 
-    fn set_vector_enabled(&mut self, vector: &MsiVector, _enabled: bool) -> Result<(), IrqError> {
-        self.route_for(vector).map(|_| ())
+    fn set_vector_enabled(&mut self, vector: &MsiVector, enabled: bool) -> Result<(), IrqError> {
+        let (raw, _) = self.route_for(vector)?;
+        self.routes
+            .get_mut(&raw)
+            .ok_or(IrqError::InvalidIrq)?
+            .endpoint_enabled = enabled;
+        Ok(())
     }
 
     fn set_vector_affinity(
@@ -197,10 +257,15 @@ impl Interface for X86MsiProvider {
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
         let (raw, _) = self.route_for(vector)?;
-        self.routes
-            .get_mut(&raw)
-            .ok_or(IrqError::InvalidIrq)?
-            .destination = Self::destination(affinity)?;
+        let destination = Self::destination(affinity)?;
+        let route = self.routes.get_mut(&raw).ok_or(IrqError::InvalidIrq)?;
+        if route.destination == destination {
+            return Ok(());
+        }
+        if route.endpoint_enabled {
+            return Err(IrqError::Unsupported);
+        }
+        route.destination = destination;
         Ok(())
     }
 
@@ -220,20 +285,45 @@ fn msi_message(vector: u8, destination: u8) -> MsiMessage {
     MsiMessage::new(target.address, target.data)
 }
 
-pub(super) fn set_irq_affinity(
+fn with_msi_provider<R>(
     irq: IrqId,
-    affinity: crate::irq::IrqAffinity,
-) -> Result<(), IrqError> {
+    f: impl FnOnce(&mut X86MsiProvider) -> Result<R, IrqError>,
+) -> Result<R, IrqError> {
     let domain = crate::irq::domain_by_id(irq.domain).ok_or(IrqError::InvalidIrq)?;
     if domain.kind != crate::irq::IrqDomainKind::X86Msi {
         return Err(IrqError::InvalidIrq);
     }
     let provider = rdrive::get::<Msi>(domain.owner).map_err(|_| IrqError::Unsupported)?;
     let mut provider = provider.try_lock().map_err(|_| IrqError::Busy)?;
-    provider
+    let provider = provider
         .typed_mut::<X86MsiProvider>()
-        .ok_or(IrqError::Unsupported)?
-        .set_parent_affinity(irq, affinity)
+        .ok_or(IrqError::Unsupported)?;
+    f(provider)
+}
+
+pub(super) fn set_parent_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError> {
+    with_msi_provider(irq, |provider| provider.set_parent_enabled(irq, enabled))
+}
+
+pub(super) fn irq_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+    with_msi_provider(irq, |provider| provider.line_state(irq))
+}
+
+pub(super) fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    with_msi_provider(irq, |provider| {
+        let vector = provider.parent_vector(irq)?;
+        if !provider.routes.contains_key(&vector) {
+            return Err(IrqError::InvalidIrq);
+        }
+        super::apic_reachable_cpus()
+    })
+}
+
+pub(super) fn set_irq_affinity(
+    irq: IrqId,
+    affinity: crate::irq::IrqAffinity,
+) -> Result<(), IrqError> {
+    with_msi_provider(irq, |provider| provider.set_parent_affinity(irq, affinity))
 }
 
 #[cfg(test)]
@@ -252,6 +342,7 @@ mod tests {
             MsiRoute {
                 leaf_irq: IrqId::new(IrqDomainId(9), HwIrq(0)),
                 destination: 0,
+                endpoint_enabled: false,
             },
         );
 

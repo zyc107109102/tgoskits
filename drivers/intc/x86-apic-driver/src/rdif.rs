@@ -23,7 +23,7 @@ use rdif_intc::{
     DriverGeneric, HwIrq, Interface, IrqError, IrqTranslation,
 };
 
-use crate::ioapic::{IoApicInfo, PinPolarity, TriggerMode, X86IoApic};
+use crate::ioapic::{IoApicInfo, IoApicInputState, PinPolarity, TriggerMode, X86IoApic};
 
 /// Multi-chip I/O APIC interrupt controller for one ACPI GSI domain.
 pub struct IoApicIntc {
@@ -111,6 +111,31 @@ impl IoApicIntc {
         }
         self.remember_destination(route.vector, destination);
         true
+    }
+
+    /// Returns the routes this controller remembered for `gsi`.
+    pub fn remembered_routes(&self, gsi: u32) -> Vec<AcpiGsiRoute> {
+        self.routes
+            .iter()
+            .copied()
+            .filter(|route| route.gsi == gsi)
+            .collect()
+    }
+
+    /// Reads the hardware state of one route's redirection entry.
+    ///
+    /// Firmware-resolved routes that were never configured through this
+    /// controller are still mapped by `chip_owns_route`, so the platform glue
+    /// can read their hardware baseline without allocating a new route.
+    pub fn route_state(&mut self, route: &AcpiGsiRoute) -> Result<IoApicInputState, IrqError> {
+        let ioapic = self
+            .ioapics
+            .iter_mut()
+            .find(|ioapic| chip_owns_route(ioapic, route))
+            .ok_or(IrqError::NotFound)?;
+        ioapic
+            .input_state(route.controller_input)
+            .map_err(|_| IrqError::Controller)
     }
 
     fn ioapic_for_route_mut(&mut self, route: &AcpiGsiRoute) -> Option<&mut X86IoApic> {

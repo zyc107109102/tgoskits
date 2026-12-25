@@ -6,8 +6,9 @@ use ax_lazyinit::OnceLock;
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
     CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqContext, IrqDomainId, IrqError,
-    IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin, IrqOutcome, IrqRequest, IrqReturn, IrqScope,
-    IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode, ThreadedIrq, ThreadedRoute, TrapVector,
+    IrqExecution, IrqHandle, IrqId, IrqLineState, IrqOps, IrqOrigin, IrqOutcome, IrqPlacement,
+    IrqRequest, IrqReturn, IrqScope, IrqSource, IrqStatus, IrqTrigger, Registry, ShareMode,
+    ThreadedIrq, ThreadedRoute, TrapVector,
 };
 
 #[cfg(target_arch = "loongarch64")]
@@ -92,7 +93,14 @@ impl IrqOps for PlatIrqOps {
     type LocalIrqState = usize;
 
     fn current_cpu(&self) -> CpuId {
-        CpuId(crate::percpu::this_cpu_id())
+        #[cfg(test)]
+        {
+            CpuId(0)
+        }
+        #[cfg(not(test))]
+        {
+            CpuId(crate::percpu::this_cpu_id())
+        }
     }
 
     fn cpu_online(&self, cpu: CpuId) -> bool {
@@ -100,7 +108,14 @@ impl IrqOps for PlatIrqOps {
     }
 
     fn in_irq_context(&self) -> bool {
-        crate::irq::in_irq_context()
+        #[cfg(test)]
+        {
+            false
+        }
+        #[cfg(not(test))]
+        {
+            crate::irq::in_irq_context()
+        }
     }
 
     fn local_irq_save(&self) -> Self::LocalIrqState {
@@ -140,8 +155,19 @@ impl IrqOps for PlatIrqOps {
         set_affinity(irq, affinity)
     }
 
-    fn is_enabled(&self, _irq: IrqId, _cpu: Option<CpuId>) -> Result<bool, IrqError> {
-        Err(IrqError::Unsupported)
+    fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        reachable_cpus(irq)
+    }
+
+    fn line_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        line_state(irq)
+    }
+
+    fn is_enabled(&self, irq: IrqId, cpu: Option<CpuId>) -> Result<bool, IrqError> {
+        if cpu.is_some() {
+            return Err(IrqError::Unsupported);
+        }
+        line_state(irq).map(|state| state.enabled)
     }
 
     fn is_pending(&self, _irq: IrqId, _cpu: Option<CpuId>) -> Result<bool, IrqError> {
@@ -268,17 +294,27 @@ pub fn in_irq_context_pinned(pin: &ax_percpu::CpuPin<'_>) -> bool {
     IRQ_CONTEXT_DEPTH.with_current(pin, |depth| depth.load(Ordering::Relaxed) != 0)
 }
 
+/// Migrates one registered IRQ action to the requested placement policy.
+pub fn set_affinity_for_handle(handle: IrqHandle, policy: IrqPlacement) -> Result<(), IrqError> {
+    registry().set_affinity(handle, policy)
+}
+
+/// Returns the effective affinity recorded for `handle`.
+pub fn effective_affinity(handle: IrqHandle) -> Result<IrqAffinity, IrqError> {
+    registry().effective_affinity(handle)
+}
+
+/// Returns the hardware-reachable CPUs for `irq` through the active registry.
+pub fn registry_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    registry().reachable_cpus(irq)
+}
+
 /// Requests an IRQ action through the dynamic IRQ framework.
+///
+/// `AutoEnable` is consumed by the registry as part of the registration
+/// transaction; the platform adapter must not enable the line a second time.
 pub fn request_irq(irq: IrqId, request: IrqRequest) -> Result<IrqHandle, IrqError> {
-    let auto_enable = request.auto_enable_mode();
-    let handle = registry().request(irq, request)?;
-    if auto_enable == AutoEnable::Yes
-        && let Err(err) = registry().enable(handle)
-    {
-        let _ = registry().free(handle);
-        return Err(err);
-    }
-    Ok(handle)
+    registry().request(irq, request)
 }
 
 /// Requests a shared IRQ action.
@@ -463,6 +499,12 @@ pub trait IrqIf {
     /// Routes a global IRQ to a fixed CPU when supported.
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError>;
 
+    /// Reads the target and enable state owned by the platform controller.
+    fn line_state(irq: IrqId) -> Result<IrqLineState, IrqError>;
+
+    /// Returns the CPUs the platform controller can route `irq` to.
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError>;
+
     /// Handles the IRQ.
     ///
     /// It is called by the common interrupt handler. Platform implementations
@@ -497,13 +539,15 @@ pub trait IrqIf {
 mod tests {
     use core::{
         cell::RefCell,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use super::*;
     use crate::impl_plat_interface;
 
     static ENABLE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static MASK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LINE_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAIL_ENABLE: AtomicUsize = AtomicUsize::new(0);
     static FAIL_SEND_IPI: AtomicUsize = AtomicUsize::new(0);
 
@@ -543,11 +587,20 @@ mod tests {
             Ok(())
         }
 
-        fn set_enable(_irq: IrqId, _enabled: bool) -> Result<(), IrqError> {
+        fn set_enable(_irq: IrqId, enabled: bool) -> Result<(), IrqError> {
             ENABLE_CALLS.fetch_add(1, Ordering::Relaxed);
+            if !enabled {
+                // Masking is the snapshot/rollback primitive; a controllable
+                // unmask failure must not turn every mask into a failed
+                // transition.
+                MASK_CALLS.fetch_add(1, Ordering::Relaxed);
+                LINE_ENABLED.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
             if FAIL_ENABLE.load(Ordering::Relaxed) != 0 {
                 return Err(IrqError::Controller);
             }
+            LINE_ENABLED.store(true, Ordering::SeqCst);
             Ok(())
         }
 
@@ -556,6 +609,17 @@ mod tests {
         }
 
         fn set_affinity(_irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
+            Err(IrqError::Unsupported)
+        }
+
+        fn line_state(_irq: IrqId) -> Result<IrqLineState, IrqError> {
+            Ok(IrqLineState {
+                affinity: IrqAffinity::Any,
+                enabled: LINE_ENABLED.load(Ordering::SeqCst),
+            })
+        }
+
+        fn reachable_cpus(_irq: IrqId) -> Result<CpuMask, IrqError> {
             Err(IrqError::Unsupported)
         }
 
@@ -610,35 +674,60 @@ mod tests {
         assert_eq!(*events.borrow(), ["controller-ack", "logical-dispatch"]);
     }
 
+    static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_registry_test() -> std::sync::MutexGuard<'static, ()> {
+        REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn reset_mock_line_state() {
+        ENABLE_CALLS.store(0, Ordering::Relaxed);
+        MASK_CALLS.store(0, Ordering::Relaxed);
+        LINE_ENABLED.store(false, Ordering::SeqCst);
+    }
+
     #[test]
     fn request_irq_auto_enable_no_does_not_enable_line() {
+        let _guard = lock_registry_test();
         let irq = IrqId::new(IrqDomainId(0xff), HwIrq(1));
         let request = IrqRequest::new(|_| IrqReturn::Handled).auto_enable(AutoEnable::No);
 
-        ENABLE_CALLS.store(0, Ordering::Relaxed);
+        reset_mock_line_state();
         let handle = request_irq(irq, request).unwrap();
 
-        assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 0);
-        assert_eq!(irq_status(handle).unwrap().action_enabled, false);
+        // The registry snapshots the line by masking it once, but AutoEnable::No
+        // must not issue any unmask.
+        assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(MASK_CALLS.load(Ordering::Relaxed), 1);
+        let status = irq_status(handle).unwrap();
+        assert_eq!(status.action_enabled, false);
+        assert_eq!(status.line_enabled, false);
 
         free_irq(handle).unwrap();
     }
 
     #[test]
     fn request_irq_rolls_back_action_when_auto_enable_fails() {
+        let _guard = lock_registry_test();
         let irq = IrqId::new(IrqDomainId(0xff), HwIrq(2));
         let request = || IrqRequest::new(|_| IrqReturn::Handled);
 
-        ENABLE_CALLS.store(0, Ordering::Relaxed);
+        reset_mock_line_state();
         FAIL_ENABLE.store(1, Ordering::Relaxed);
         let err = request_irq(irq, request()).unwrap_err();
 
+        // Only the unmask fails; the initial mask and rollback mask succeed.
         assert_eq!(err, IrqError::Controller);
-        assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(ENABLE_CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(MASK_CALLS.load(Ordering::Relaxed), 2);
 
         FAIL_ENABLE.store(0, Ordering::Relaxed);
         let handle = request_irq(irq, request()).unwrap();
-        assert_eq!(irq_status(handle).unwrap().action_enabled, true);
+        let status = irq_status(handle).unwrap();
+        assert_eq!(status.action_enabled, true);
+        assert_eq!(status.line_enabled, true);
 
         free_irq(handle).unwrap();
     }

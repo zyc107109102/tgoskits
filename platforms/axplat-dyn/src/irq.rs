@@ -1,14 +1,12 @@
 use ax_plat::irq::{
-    CpuId, IrqAffinity, IrqError, IrqId, IrqIf, IrqOrigin, IrqSource, IrqTrigger, TrapVector,
-    dispatch_ipi_irq_on, dispatch_irq_on,
+    CpuId, CpuMask, IrqAffinity, IrqError, IrqId, IrqIf, IrqLineState, IrqOrigin, IrqSource,
+    IrqTrigger, TrapVector, dispatch_ipi_irq_on, dispatch_irq_on,
 };
 
 #[cfg(all(target_arch = "loongarch64", feature = "hv"))]
 mod loongarch64_hv;
 #[cfg(all(target_arch = "riscv64", feature = "hv"))]
 mod riscv64_hv;
-#[cfg(any(all(target_arch = "riscv64", feature = "hv"), test))]
-use ax_riscv_plic::SOURCE_COUNT as RISCV_PLIC_SOURCE_COUNT;
 
 struct IrqIfImpl;
 
@@ -48,6 +46,14 @@ impl IrqIf for IrqIfImpl {
 
     fn set_affinity(irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
         somehal::irq::irq_set_affinity(irq, affinity)
+    }
+
+    fn line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+        somehal::irq::irq_line_state(irq)
+    }
+
+    fn reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        somehal::irq::irq_reachable_cpus(irq)
     }
 
     /// Handles the IRQ.
@@ -147,71 +153,4 @@ impl IrqIf for IrqIfImpl {
 
 fn current_irq_cpu() -> CpuId {
     CpuId(ax_plat::percpu::this_cpu_id())
-}
-
-#[cfg(test)]
-fn is_guest_forwardable(irq: IrqId) -> bool {
-    somehal::irq::domain_is_kind(irq.domain, somehal::irq::IrqDomainKind::RiscvPlic)
-}
-
-#[cfg(test)]
-fn riscv_plic_source_index(irq: IrqId) -> Option<usize> {
-    if !is_guest_forwardable(irq) {
-        return None;
-    }
-    let source = irq.hwirq.0 as usize;
-    (1..RISCV_PLIC_SOURCE_COUNT)
-        .contains(&source)
-        .then_some(source)
-}
-
-#[cfg(test)]
-mod tests {
-    use ax_lazyinit::OnceLock;
-    use ax_plat::irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqId};
-
-    fn plic_irq(hwirq: u32) -> IrqId {
-        static PLIC_DOMAIN: OnceLock<somehal::irq::IrqDomainId> = OnceLock::new();
-
-        let domain = *PLIC_DOMAIN.call_once(|| {
-            somehal::irq::domains_by_kind(somehal::irq::IrqDomainKind::RiscvPlic)
-                .first()
-                .map(|domain| domain.id)
-                .unwrap_or_else(|| {
-                    somehal::irq::register_root(
-                        rdrive::DeviceId::new(),
-                        somehal::irq::IrqDomainKind::RiscvPlic,
-                        None,
-                    )
-                    .unwrap()
-                })
-        });
-        IrqId::new(domain, HwIrq(hwirq))
-    }
-
-    #[test]
-    fn cpu_local_irq_is_never_forwarded_to_guest() {
-        let irq = IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(5));
-
-        assert!(!super::is_guest_forwardable(irq));
-    }
-
-    #[test]
-    fn plic_irq_can_be_forwarded_to_guest() {
-        let irq = plic_irq(10);
-
-        assert!(super::is_guest_forwardable(irq));
-    }
-
-    #[test]
-    fn only_real_plic_sources_have_virtual_irq_source_index() {
-        let irq = plic_irq(2);
-        assert_eq!(super::riscv_plic_source_index(irq), Some(2));
-
-        let reserved = IrqId::new(irq.domain, HwIrq(0));
-        assert_eq!(super::riscv_plic_source_index(reserved), None);
-
-        let out_of_range = IrqId::new(irq.domain, HwIrq(super::RISCV_PLIC_SOURCE_COUNT as u32));
-        assert_eq!(super::riscv_plic_source_index(out_of_range), None);
-    }
 }

@@ -211,6 +211,14 @@ impl MappingPlan {
         platform: &super::BootPlatform,
         _uart: Option<&super::MemoryDescriptor>,
     ) -> Result<super::ram::BootAllocations, super::NoMapError> {
+        #[cfg(not(target_arch = "loongarch64"))]
+        {
+            self.layout = None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.secondary = None;
+        }
         let kernel_va = super::__kimage_va(kernel.start) as usize;
         #[cfg(not(target_arch = "loongarch64"))]
         let constraints = {
@@ -266,11 +274,20 @@ impl MappingPlan {
                         .map_err(|_| super::NoMapError::InvalidRange)?,
                 );
             }
-            let selected = self.fit(plan, |requests| {
+            let selected = match self.fit(plan, |requests| {
                 crate::arch::visit_boot_mappings(map, &inputs, |purpose, mapping| {
                     record_boot_mapping(requests, purpose, mapping)
                 })
-            })?;
+            }) {
+                Ok(selected) => selected,
+                Err(error) => {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        self.secondary = None;
+                    }
+                    return Err(error);
+                }
+            };
             #[cfg(not(target_arch = "loongarch64"))]
             {
                 self.layout = Some(layout);
@@ -373,12 +390,6 @@ impl MappingPlan {
                 .expect("selected AArch64 boot mappings");
             (plan, secondary)
         };
-        // SAFETY: only the boot CPU builds the accepted plan. Rejected
-        // firmware map candidates have been dropped and no secondary runs yet.
-        #[cfg(not(target_arch = "loongarch64"))]
-        unsafe {
-            super::publish_boot_layout(layout, &WORKSPACE.ram);
-        }
         let mut table = new_boot_table();
         plan.install(&mut table, |request| {
             let config = &request.config;
@@ -391,6 +402,13 @@ impl MappingPlan {
         })?;
         #[cfg(target_arch = "aarch64")]
         secondary.install()?;
+        // SAFETY: only the boot CPU builds the accepted plan. Rejected
+        // firmware map candidates have been dropped, the complete boot table
+        // has been installed in RAM, and no secondary runs yet.
+        #[cfg(not(target_arch = "loongarch64"))]
+        unsafe {
+            super::publish_boot_layout(layout, &WORKSPACE.ram);
+        }
         // SAFETY: the boot CPU has finished allocating frames and no
         // runtime consumer has observed the physical inventory yet.
         unsafe {

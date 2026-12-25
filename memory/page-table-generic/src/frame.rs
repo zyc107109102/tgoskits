@@ -799,6 +799,11 @@ where
 
     /// Copy only the requested bytes (relative to this entry), rounded out
     /// to base pages. Split a source block logically, never in the boot table.
+    ///
+    /// `changed` is set whenever a descriptor in the visible target hierarchy
+    /// changes. Writes into a newly allocated, still unattached child table are
+    /// tracked separately and become visible only when that table is attached,
+    /// so a failed unattached subtree does not report a visible change.
     pub(crate) fn copy_missing_leaves_from(
         &mut self,
         source: &Self,
@@ -806,17 +811,19 @@ where
         index: usize,
         level: usize,
         range: core::ops::Range<usize>,
-    ) -> PagingResult<bool> {
+        changed: &mut bool,
+    ) -> PagingResult<()> {
         let target = self.as_slice()[index];
         if entry.unused()
             || (!target.unused() && (level == 1 || !target.present() || target.huge(true)))
         {
-            return Ok(false);
+            return Ok(());
         }
         let block = entry.huge(level > 1);
         if level == 1 || (block && target.unused() && range == (0..Self::level_size(level))) {
             self.as_slice_mut()[index] = entry;
-            return Ok(true);
+            *changed = true;
+            return Ok(());
         }
         if !entry.present() {
             return Err(PagingError::hierarchy_error(
@@ -824,41 +831,60 @@ where
             ));
         }
 
+        let target_unused = target.unused();
         let source_child =
             (!block).then(|| Self::from_pte(&entry, level, source.allocator.clone()));
-        let mut child = if target.unused() {
+        let mut child = if target_unused {
             Self::new(self.allocator.clone())?
         } else {
             Self::from_pte(&target, level, self.allocator.clone())
         };
         let stride = Self::level_size(level - 1);
-        let result = (|| {
-            let mut changed = false;
-            for slot in range.start / stride..range.end.div_ceil(stride) {
-                let offset = slot * stride;
-                let part = range.start.saturating_sub(offset)..(range.end - offset).min(stride);
-                let leaf = if let Some(table) = &source_child {
-                    table.as_slice()[slot]
-                } else {
-                    let addr = entry
-                        .paddr(true)
-                        .as_usize()
-                        .checked_add(offset)
-                        .ok_or_else(|| PagingError::address_overflow("source block offset"))?;
-                    T::P::new_page(PhysAddr::from_usize(addr), entry.config(true), level > 2)
-                };
-                changed |= child.copy_missing_leaves_from(source, leaf, slot, level - 1, part)?;
-            }
-            Ok(changed)
-        })();
-        if target.unused() {
-            if matches!(result, Ok(true)) {
+        let mut new_child_changed = false;
+        let result = {
+            let visible_changed: &mut bool = if target_unused {
+                &mut new_child_changed
+            } else {
+                &mut *changed
+            };
+            (|| {
+                for slot in range.start / stride..range.end.div_ceil(stride) {
+                    let offset = slot * stride;
+                    let part = range.start.saturating_sub(offset)..(range.end - offset).min(stride);
+                    let leaf = if let Some(table) = &source_child {
+                        table.as_slice()[slot]
+                    } else {
+                        let addr = entry
+                            .paddr(true)
+                            .as_usize()
+                            .checked_add(offset)
+                            .ok_or_else(|| PagingError::address_overflow("source block offset"))?;
+                        T::P::new_page(PhysAddr::from_usize(addr), entry.config(true), level > 2)
+                    };
+                    child.copy_missing_leaves_from(
+                        source,
+                        leaf,
+                        slot,
+                        level - 1,
+                        part,
+                        visible_changed,
+                    )?;
+                }
+                Ok(())
+            })()
+        };
+        if target_unused {
+            if result.is_ok() && new_child_changed {
                 self.as_slice_mut()[index] = T::P::new_table(child.paddr);
+                *changed = true;
+                Ok(())
             } else {
                 child.deallocate_recursive(level - 1);
+                result
             }
+        } else {
+            result
         }
-        result
     }
 }
 

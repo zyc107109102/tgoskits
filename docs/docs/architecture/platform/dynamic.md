@@ -195,18 +195,19 @@ fn set_oneshot_timer(ns)          {
 ```rust
 fn handle(vector) {
     let active = somehal::irq::begin_irq(vector.0)?;
-    let irq    = active.id();
-    // riscv64 + hv：若属于 PLIC domain，尝试虚拟注入
+    let irq    = active.id(); // 已从控制器物理 IRQ 解析为逻辑叶子 IRQ
+    // riscv64 + hv：若为可转发 PLIC claim，先尝试交给 guest 绑定
     let outcome = ax_plat::irq::dispatch_irq(irq);
     // loongarch64 + hv：若 dispatch 未处理，回退到 guest 路由
-    drop(active); // 触发 EOI/complete
+    drop(active); // 触发 EOI/complete，并释放路由读守卫
 }
 ```
 
-- `set_enable`、`set_affinity`：`IrqAffinity` 与 `somehal::irq` 共用 `irq_framework` 类型，无需转换；`IpiTarget` 仍由 `axplat-dyn` 校验 CPU 在线后转发。
+- `set_enable`、`set_affinity`：`IrqAffinity` 与 `somehal::irq` 共用 `irq_framework` 类型，无需转换；这里实现的是平台底层的硬件目标写入，设备注册和迁移通过 IRQ Registry 的 `IrqPlacement`/`IrqHandle` 入口。`IpiTarget` 仍由 `axplat-dyn` 校验 CPU 在线后转发。
+- `line_state`、`reachable_cpus`：分别转发到 `somehal::irq::irq_line_state` 和 `somehal::irq::irq_reachable_cpus`；后者只读查询平台能力，无法证明时返回 `Unsupported`。
 - `resolve_percpu(hwirq)`：aarch64 走 `somehal::irq::aarch64_gic_irq_id_checked`；其它架构用 `CPU_LOCAL_IRQ_DOMAIN` 包装。
 - `send_ipi` / `ipi_irq`：转发 `IpiTarget` 到 `somehal::irq::send_ipi`。
-- `feature = "hv"` 时（RISC-V）：通过 `AtomicPtr<fn(usize) -> bool>` 暴露 `register_virtual_irq_injector`，让 hypervisor 注入 guest 中断。
+- `feature = "hv"` 时：RISC-V 经 `RiscvHvIrqIf`/`RiscvHvIrqSink` 把可转发 PLIC claim token 交给 guest 绑定；LoongArch 经 `LoongArchHvIrqIf` 注册 `fn(usize, usize, usize, usize)` 注入器和 guest 路由，dispatch 未处理时调用注入器。
 
 ### irq/loongarch64_hv.rs — guest IRQ 路由表
 

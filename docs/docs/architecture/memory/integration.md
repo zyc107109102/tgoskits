@@ -56,7 +56,7 @@ ArceOS 是公共 runtime 和 Host Stage-1 的主要集成者。它使用统一 a
 
 ### 2.1 内核与用户地址空间
 
-启用 paging 时，`ax-runtime` 调用 `ax_mm::init_memory_management()`，后者创建 fine-grained kernel page table、写 root register 并 flush；当前没有多核失效 capability 校验，跨核 shootdown 由解除共享映射的调用点按需执行（见[页表分层](./page-table.md#42-多核远端失效)）。
+启用 paging 时，`ax-runtime` 调用 `ax_mm::init_memory_management()`，后者创建 fine-grained kernel page table、按允许区间继承启动映射、写 root register 并 flush；当前没有多核失效 capability 校验，跨核 shootdown 由解除共享映射的调用点按需执行（见[页表分层](./page-table.md#42-多核远端失效)）。
 
 | 资源 | ArceOS 路径 | Usage |
 | --- | --- | --- |

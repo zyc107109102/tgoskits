@@ -6,7 +6,7 @@ use sbi_rt::HartMask;
 
 use super::{aia::AplicController, plic};
 use crate::{
-    irq::{CpuBootRole, IrqDomainId, IrqDomainKind, IrqError, IrqId},
+    irq::{CpuBootRole, IrqDomain, IrqDomainId, IrqDomainKind, IrqError, IrqId},
     irq_routing::{
         RISCV_S_SOFT_IRQ, RISCV_S_TIMER_IRQ, RiscvTrapIrq, classify_riscv_trap,
         publish_riscv_external_backend, riscv_cpu_local_irq_from_raw,
@@ -20,14 +20,21 @@ pub(super) enum ExternalIrqBackend {
 
 static EXTERNAL_IRQ: OnceLock<ExternalIrqBackend> = OnceLock::new();
 
-pub(super) fn is_external_domain(domain: IrqDomainId) -> bool {
+fn is_external_target(domain: IrqDomainId, record: Option<&IrqDomain>) -> bool {
     match external_backend() {
         Some(ExternalIrqBackend::Plic) => {
-            crate::irq::domain_is_kind(domain, IrqDomainKind::RiscvPlic)
+            record.is_some_and(|record| record.kind == IrqDomainKind::RiscvPlic)
         }
         Some(ExternalIrqBackend::AplicImsic(controller)) => controller.domain() == domain,
         None => false,
     }
+}
+
+pub(super) fn with_external_intc<R>(
+    domain: IrqDomainId,
+    f: impl FnOnce(&mut rdif_intc::Intc) -> Result<R, IrqError>,
+) -> Result<R, IrqError> {
+    crate::irq::with_intc_by_domain_filtered(domain, |record| is_external_target(domain, record), f)
 }
 
 /// Run controller setup only if this probe owns the only supervisor backend.

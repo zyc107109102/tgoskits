@@ -2,6 +2,12 @@
 
 mod mocks;
 
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
+
 use mocks::*;
 use page_table_generic::*;
 
@@ -431,4 +437,371 @@ fn cloned_root_entries_preserve_non_present_leaves() {
         target.query(VirtAddr::from_usize(PAGE)).unwrap().0,
         PhysAddr::from_usize(PHYS_PAGE)
     );
+}
+
+std::thread_local! {
+    static COPY_FULL_FLUSHES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn reset_copy_full_flushes() {
+    COPY_FULL_FLUSHES.with(|count| count.set(0));
+}
+
+fn copy_full_flushes() -> usize {
+    COPY_FULL_FLUSHES.with(|count| count.get())
+}
+
+#[derive(Clone, Copy)]
+struct CopyFlushMeta;
+
+impl TableMeta for CopyFlushMeta {
+    type P = PteImpl;
+
+    const PAGE_SIZE: usize = PAGE_SIZE;
+    const LEVEL_BITS: &[usize] = &[9, 9, 9, 9];
+    const MAX_BLOCK_LEVEL: usize = 3;
+
+    fn flush(vaddr: Option<VirtAddr>) {
+        if vaddr.is_none() {
+            COPY_FULL_FLUSHES.with(|count| count.set(count.get() + 1));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AllocatorCounts {
+    allocations: usize,
+    deallocations: usize,
+    live: usize,
+}
+
+struct AllocatorState {
+    live: HashSet<usize>,
+    remaining: Option<usize>,
+    allocations: usize,
+    deallocations: usize,
+}
+
+impl AllocatorState {
+    fn take_allocation_permit(&mut self) -> bool {
+        match self.remaining {
+            Some(0) => false,
+            Some(remaining) => {
+                self.remaining = Some(remaining - 1);
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+/// Identity-mapped frame allocator that can stop after a fixed allocation count.
+#[derive(Clone)]
+struct BudgetedFram4k {
+    state: Arc<Mutex<AllocatorState>>,
+}
+
+impl BudgetedFram4k {
+    fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(AllocatorState {
+                live: HashSet::new(),
+                remaining: None,
+                allocations: 0,
+                deallocations: 0,
+            })),
+        }
+    }
+
+    /// Lets the next `count` allocation requests succeed, then returns `None`.
+    fn allow_allocations(&self, count: usize) {
+        self.state.lock().unwrap().remaining = Some(count);
+    }
+
+    fn snapshot(&self) -> AllocatorCounts {
+        let state = self.state.lock().unwrap();
+        AllocatorCounts {
+            allocations: state.allocations,
+            deallocations: state.deallocations,
+            live: state.live.len(),
+        }
+    }
+
+    fn allocate(&self, frames: usize, align: usize) -> Option<PhysAddr> {
+        if frames == 0 {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.take_allocation_permit() {
+            return None;
+        }
+        drop(state);
+        let paddr = Fram4k.alloc_frames(frames, align)?;
+        let base = paddr.as_usize();
+        let mut state = self.state.lock().unwrap();
+        for index in 0..frames {
+            let frame = base + index * PAGE_SIZE;
+            assert!(state.live.insert(frame), "allocator returned a live frame");
+        }
+        state.allocations += frames;
+        Some(paddr)
+    }
+}
+
+impl FrameAllocator for BudgetedFram4k {
+    fn alloc_frame(&self) -> Option<PhysAddr> {
+        self.allocate(1, PAGE_SIZE)
+    }
+
+    fn dealloc_frame(&self, frame: PhysAddr) {
+        self.dealloc_frames(frame, 1, PAGE_SIZE);
+    }
+
+    fn alloc_frames(&self, frames: usize, align: usize) -> Option<PhysAddr> {
+        self.allocate(frames, align)
+    }
+
+    fn dealloc_frames(&self, start: PhysAddr, frames: usize, frame_size: usize) {
+        if frames == 0 {
+            return;
+        }
+        let base = start.as_usize();
+        {
+            let mut state = self.state.lock().unwrap();
+            for index in 0..frames {
+                let frame = base + index * PAGE_SIZE;
+                assert!(
+                    state.live.remove(&frame),
+                    "freeing untracked frame {frame:#x}"
+                );
+            }
+            state.deallocations += frames;
+        }
+        Fram4k.dealloc_frames(start, frames, frame_size);
+    }
+
+    fn phys_to_virt(&self, paddr: PhysAddr) -> *mut u8 {
+        Fram4k.phys_to_virt(paddr)
+    }
+}
+
+fn map_budgeted_page(
+    table: &mut PageTable<CopyFlushMeta, BudgetedFram4k>,
+    vaddr: usize,
+    paddr: usize,
+    flags: MappingFlags,
+) {
+    table
+        .map_page(
+            VirtAddr::from_usize(vaddr),
+            PhysAddr::from_usize(paddr),
+            PAGE_SIZE,
+            flags.into(),
+        )
+        .unwrap();
+}
+
+fn assert_mappings(
+    table: &PageTable<CopyFlushMeta, BudgetedFram4k>,
+    mappings: &[(usize, (PhysAddr, PteConfig, usize))],
+) {
+    for &(address, mapping) in mappings {
+        assert_eq!(table.query(VirtAddr::from_usize(address)).unwrap(), mapping);
+    }
+}
+
+#[test]
+fn partial_root_clone_failure_preserves_source_and_flushes_cloned_prefix() {
+    const FIRST_ROOT_PAGE: usize = 0x20_0000;
+    const SECOND_ROOT_PAGE: usize = ROOT_ENTRY_SIZE + 0x40_0000;
+    const EXISTING_ROOT_PAGE: usize = 2 * ROOT_ENTRY_SIZE + 0x60_0000;
+    const FIRST_PHYS: usize = 0x1000_0000;
+    const SECOND_PHYS: usize = 0x2000_0000;
+    const EXISTING_PHYS: usize = 0x4000_0000;
+
+    let allocator = BudgetedFram4k::new();
+    let mut source = PageTable::<CopyFlushMeta, BudgetedFram4k>::new(allocator.clone()).unwrap();
+    map_budgeted_page(
+        &mut source,
+        FIRST_ROOT_PAGE,
+        FIRST_PHYS,
+        MappingFlags::READ | MappingFlags::WRITE,
+    );
+    map_budgeted_page(
+        &mut source,
+        SECOND_ROOT_PAGE,
+        SECOND_PHYS,
+        MappingFlags::READ | MappingFlags::EXECUTE,
+    );
+    let source_frames = allocator.snapshot().live;
+    let source_mappings: Vec<_> = [FIRST_ROOT_PAGE, SECOND_ROOT_PAGE]
+        .into_iter()
+        .map(|address| {
+            (
+                address,
+                source.query(VirtAddr::from_usize(address)).unwrap(),
+            )
+        })
+        .collect();
+
+    let mut target = PageTable::<CopyFlushMeta, BudgetedFram4k>::new(allocator.clone()).unwrap();
+    map_budgeted_page(
+        &mut target,
+        EXISTING_ROOT_PAGE,
+        EXISTING_PHYS,
+        MappingFlags::READ | MappingFlags::WRITE,
+    );
+    let existing_mapping = target
+        .query(VirtAddr::from_usize(EXISTING_ROOT_PAGE))
+        .unwrap();
+    let before = allocator.snapshot();
+    reset_copy_full_flushes();
+    // First root entry needs three frames; the next entry's level-2 frame fails.
+    allocator.allow_allocations(4);
+
+    let result = target.clone_missing_root_entries_from(
+        &source,
+        VirtAddr::from_usize(0),
+        3 * ROOT_ENTRY_SIZE,
+    );
+
+    assert_eq!(result, Err(PagingError::NoMemory));
+    assert_eq!(
+        copy_full_flushes(),
+        1,
+        "a failed partial clone must still flush the root entry it published"
+    );
+    assert_eq!(
+        target.translate_phys(VirtAddr::from_usize(FIRST_ROOT_PAGE)),
+        Ok(PhysAddr::from_usize(FIRST_PHYS))
+    );
+    assert_eq!(
+        target.translate_phys(VirtAddr::from_usize(SECOND_ROOT_PAGE)),
+        Err(PagingError::NotMapped)
+    );
+    assert_eq!(
+        target
+            .query(VirtAddr::from_usize(EXISTING_ROOT_PAGE))
+            .unwrap(),
+        existing_mapping
+    );
+    assert_mappings(&source, &source_mappings);
+
+    let after = allocator.snapshot();
+    assert_eq!(after.allocations - before.allocations, 4);
+    assert_eq!(
+        after.deallocations - before.deallocations,
+        1,
+        "the unattached partial subtree must be reclaimed"
+    );
+    assert_eq!(
+        after.live,
+        before.live + 3,
+        "only the attached first branch stays owned by the target"
+    );
+
+    drop(target);
+    assert_eq!(allocator.snapshot().live, source_frames);
+    assert_mappings(&source, &source_mappings);
+    drop(source);
+    assert_eq!(allocator.snapshot().live, 0);
+}
+
+#[test]
+fn partial_leaf_copy_failure_preserves_source_and_flushes_attached_branch() {
+    const BASE: usize = 0x20_0000_0000;
+    const BLOCK: usize = 1 << 30;
+    const EXISTING_PAGE: usize = BASE + 0x20_0000;
+    const SECOND_BRANCH: usize = BASE + BLOCK;
+    const SECOND_BRANCH_PAGE: usize = SECOND_BRANCH + 0x20_0000;
+    const FIRST_PHYS: usize = 0x1000_0000;
+    const SECOND_PHYS: usize = 0x2000_0000;
+    const THIRD_PHYS: usize = 0x3000_0000;
+    const EXISTING_PHYS: usize = 0x4000_0000;
+
+    let allocator = BudgetedFram4k::new();
+    let mut source = PageTable::<CopyFlushMeta, BudgetedFram4k>::new(allocator.clone()).unwrap();
+    map_budgeted_page(
+        &mut source,
+        BASE,
+        FIRST_PHYS,
+        MappingFlags::READ | MappingFlags::EXECUTE,
+    );
+    map_budgeted_page(&mut source, SECOND_BRANCH, SECOND_PHYS, MappingFlags::READ);
+    map_budgeted_page(
+        &mut source,
+        SECOND_BRANCH_PAGE,
+        THIRD_PHYS,
+        MappingFlags::READ | MappingFlags::WRITE,
+    );
+    let source_frames = allocator.snapshot().live;
+    let source_mappings: Vec<_> = [BASE, SECOND_BRANCH, SECOND_BRANCH_PAGE]
+        .into_iter()
+        .map(|address| {
+            (
+                address,
+                source.query(VirtAddr::from_usize(address)).unwrap(),
+            )
+        })
+        .collect();
+
+    let mut target = PageTable::<CopyFlushMeta, BudgetedFram4k>::new(allocator.clone()).unwrap();
+    map_budgeted_page(
+        &mut target,
+        EXISTING_PAGE,
+        EXISTING_PHYS,
+        MappingFlags::READ | MappingFlags::WRITE,
+    );
+    let existing_mapping = target.query(VirtAddr::from_usize(EXISTING_PAGE)).unwrap();
+    let before = allocator.snapshot();
+    reset_copy_full_flushes();
+    // One frame fills the existing branch; the next branch allocates its
+    // level-2 table, then fails allocating the level-1 table below it.
+    allocator.allow_allocations(2);
+
+    let result = target.copy_missing_leaves_from(&source, VirtAddr::from_usize(BASE), 2 * BLOCK);
+
+    assert_eq!(result, Err(PagingError::NoMemory));
+    assert_eq!(
+        copy_full_flushes(),
+        1,
+        "a failed partial leaf copy must still flush the branch it made visible"
+    );
+    assert_eq!(
+        target.query(VirtAddr::from_usize(BASE)).unwrap(),
+        source_mappings[0].1
+    );
+    assert_eq!(
+        target.translate_phys(VirtAddr::from_usize(SECOND_BRANCH)),
+        Err(PagingError::NotMapped)
+    );
+    assert_eq!(
+        target.translate_phys(VirtAddr::from_usize(SECOND_BRANCH_PAGE)),
+        Err(PagingError::NotMapped)
+    );
+    assert_eq!(
+        target.query(VirtAddr::from_usize(EXISTING_PAGE)).unwrap(),
+        existing_mapping,
+        "the rebuilt runtime mapping keeps its physical frame and flags"
+    );
+    assert_mappings(&source, &source_mappings);
+
+    let after = allocator.snapshot();
+    assert_eq!(after.allocations - before.allocations, 2);
+    assert_eq!(
+        after.deallocations - before.deallocations,
+        1,
+        "the unattached branch table must be reclaimed recursively"
+    );
+    assert_eq!(
+        after.live,
+        before.live + 1,
+        "only the table attached inside the existing branch stays owned"
+    );
+
+    drop(target);
+    assert_eq!(allocator.snapshot().live, source_frames);
+    assert_mappings(&source, &source_mappings);
+    drop(source);
+    assert_eq!(allocator.snapshot().live, 0);
 }

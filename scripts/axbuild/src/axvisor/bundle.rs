@@ -73,13 +73,34 @@ pub(crate) fn attach(
     output: &Path,
     initramfs: &mut Option<String>,
 ) -> anyhow::Result<()> {
-    attach_with_external_assets(
+    attach_internal(
         vmconfigs,
         empty_package,
         web_ui_dist,
         output,
         initramfs,
         false,
+        &[],
+    )
+}
+
+/// Package guest configurations while substituting per-run intermediate paths.
+pub(crate) fn attach_with_overrides(
+    vmconfigs: &[PathBuf],
+    empty_package: bool,
+    web_ui_dist: Option<&Path>,
+    output: &Path,
+    initramfs: &mut Option<String>,
+    asset_overrides: &[(PathBuf, PathBuf)],
+) -> anyhow::Result<()> {
+    attach_internal(
+        vmconfigs,
+        empty_package,
+        web_ui_dist,
+        output,
+        initramfs,
+        false,
+        asset_overrides,
     )
 }
 
@@ -97,6 +118,26 @@ pub(crate) fn attach_with_external_assets(
     output: &Path,
     initramfs: &mut Option<String>,
     allow_external_assets: bool,
+) -> anyhow::Result<()> {
+    attach_internal(
+        vmconfigs,
+        empty_package,
+        web_ui_dist,
+        output,
+        initramfs,
+        allow_external_assets,
+        &[],
+    )
+}
+
+fn attach_internal(
+    vmconfigs: &[PathBuf],
+    empty_package: bool,
+    web_ui_dist: Option<&Path>,
+    output: &Path,
+    initramfs: &mut Option<String>,
+    allow_external_assets: bool,
+    asset_overrides: &[(PathBuf, PathBuf)],
 ) -> anyhow::Result<()> {
     if vmconfigs.is_empty() && web_ui_dist.is_none() && !empty_package {
         return Ok(());
@@ -133,7 +174,7 @@ pub(crate) fn attach_with_external_assets(
                 continue;
             };
             let source = Path::new(path);
-            let source = if source.is_absolute() {
+            let mut source = if source.is_absolute() {
                 source.to_path_buf()
             } else {
                 config
@@ -141,6 +182,12 @@ pub(crate) fn attach_with_external_assets(
                     .context("guest configuration has no parent")?
                     .join(source)
             };
+            if let Some((_, replacement)) = asset_overrides
+                .iter()
+                .find(|(configured, _)| configured == &source)
+            {
+                source = replacement.clone();
+            }
             if allow_external_assets && !source.is_file() {
                 ensure!(
                     Path::new(path).is_absolute(),
@@ -386,6 +433,60 @@ mod tests {
         fs::remove_file(directory.path().join("kernel_path")).unwrap();
         assert!(attach(&[config], false, None, &output, &mut None).is_err());
         assert_eq!(fs::read(archive.as_ref().unwrap()).unwrap(), prior);
+    }
+
+    #[test]
+    fn asset_overrides_replace_configured_ramdisk_without_creating_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let kernel = directory.path().join("kernel");
+        fs::write(&kernel, b"kernel").unwrap();
+        let configured = directory.path().join("configured-initramfs.cpio.gz");
+        let replacement = directory.path().join("temporary-initramfs.cpio.gz");
+        fs::write(&replacement, b"temporary initramfs").unwrap();
+        let guest = GuestConfig::default();
+        let mut document = toml::Table::try_from(&guest).unwrap();
+        let kernel_table = document.get_mut("kernel").unwrap().as_table_mut().unwrap();
+        kernel_table.insert(
+            "kernel_path".into(),
+            toml::Value::String(kernel.to_string_lossy().into_owned()),
+        );
+        kernel_table.insert(
+            "ramdisk_path".into(),
+            toml::Value::String(configured.to_string_lossy().into_owned()),
+        );
+        let config = directory.path().join("guest.toml");
+        fs::write(&config, toml::to_string(&document).unwrap()).unwrap();
+        let output = directory.path().join("host.cpio");
+        let mut archive = None;
+
+        attach_with_overrides(
+            &[config],
+            false,
+            None,
+            &output,
+            &mut archive,
+            &[(configured.clone(), replacement.clone())],
+        )
+        .unwrap();
+
+        assert!(!configured.exists());
+        let entries = parse_newc_entries(&fs::read(archive.as_ref().unwrap()).unwrap());
+        let packed = String::from_utf8(
+            entries[&format!("guest/builtin/configs/vm-{}.toml", guest.base.id)].clone(),
+        )
+        .unwrap();
+        let document: toml::Table = toml::from_str(&packed).unwrap();
+        let ramdisk = document
+            .get("kernel")
+            .and_then(toml::Value::as_table)
+            .and_then(|kernel| kernel.get("ramdisk_path"))
+            .and_then(toml::Value::as_str)
+            .unwrap();
+        assert!(ramdisk.starts_with("/guest/builtin/images/"));
+        assert_eq!(
+            entries[ramdisk.trim_start_matches('/')],
+            b"temporary initramfs"
+        );
     }
 
     #[test]

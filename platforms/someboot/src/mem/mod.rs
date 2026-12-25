@@ -700,12 +700,30 @@ pub(crate) fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 /// Coalesces temporary RAM aliases after no-map pages have been split out.
+///
+/// Firmware may describe RAM, initrd/DTB reservations, or holes without page
+/// alignment. Adjacent RAM-backed descriptors are merged by physical coverage
+/// first; the real RAM outer boundary is then rounded inward to complete
+/// pages, while forbidden pages have already been split and rounded outward.
+/// A mapping therefore never consumes bytes outside the firmware RAM span.
 #[cfg(any(not(target_arch = "loongarch64"), test))]
 pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
     map: impl IntoIterator<Item = &'a MemoryDescriptor>,
     mut visit: impl FnMut(Range<usize>, MemoryMapping) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut pending: Option<(Range<usize>, MemoryMapping)> = None;
+    let mut emit = |range: Range<usize>, policy: MemoryMapping| -> Result<(), E> {
+        let page = crate::consts::PAGE_SIZE;
+        let start = range
+            .start
+            .checked_next_multiple_of(page)
+            .ok_or_else(|| E::from(NoMapError::InvalidRange))?;
+        let end = range.end & !(page - 1);
+        if start < end {
+            visit(start..end, policy)?;
+        }
+        Ok(())
+    };
     for region in map {
         if region.mapping == MemoryMapping::NoMap
             || region.mapping.cache() == Some(MemoryCache::Device)
@@ -727,11 +745,11 @@ pub(crate) fn visit_boot_ram<'a, E: From<NoMapError>>(
             continue;
         }
         if let Some((previous, previous_policy)) = pending.replace((range, policy)) {
-            visit(previous, previous_policy)?;
+            emit(previous, previous_policy)?;
         }
     }
     if let Some((last, policy)) = pending {
-        visit(last, policy)?;
+        emit(last, policy)?;
     }
     Ok(())
 }
@@ -1275,6 +1293,37 @@ mod tests {
             ));
             assert_eq!(map.as_slice(), before.as_slice());
         }
+    }
+
+    #[test]
+    fn boot_ram_ranges_round_inward_around_forbidden_pages() {
+        use alloc::vec::Vec;
+
+        let page = crate::consts::PAGE_SIZE;
+        let map = [
+            MemoryDescriptor::new_with_range(0x8000_0100..0x8020_0000, MemoryType::Free),
+            MemoryDescriptor {
+                mapping: MemoryMapping::NoMap,
+                ..MemoryDescriptor::new_with_range(
+                    0x8020_0000..0x8020_0000 + page,
+                    MemoryType::Reserved,
+                )
+            },
+            MemoryDescriptor::new_with_range(
+                0x8020_0000 + page..0x8800_0f00,
+                MemoryType::Free,
+            ),
+        ];
+        let mut ranges = Vec::new();
+        visit_boot_ram::<NoMapError>(&map, |range, _| {
+            ranges.push(range);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ranges.as_slice(),
+            &[0x8000_1000..0x8020_0000, 0x8020_0000 + page..0x8800_0000]
+        );
     }
 
     #[test]

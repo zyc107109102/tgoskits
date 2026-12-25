@@ -118,6 +118,58 @@ impl IrqDomainTable {
         self.next_id = id + 1;
         Ok(IrqDomainId(id))
     }
+
+    fn contains(&self, id: IrqDomainId) -> bool {
+        self.domains.iter().any(|record| record.domain.id == id)
+    }
+
+    fn parent_of(&self, id: IrqDomainId) -> Option<IrqDomainId> {
+        self.domains
+            .iter()
+            .find(|record| record.domain.id == id)
+            .and_then(|record| record.domain.parent)
+    }
+
+    fn is_strict_ancestor(&self, ancestor: IrqDomainId, descendant: IrqDomainId) -> bool {
+        if ancestor == descendant || !self.contains(ancestor) || !self.contains(descendant) {
+            return false;
+        }
+        let mut next = self.parent_of(descendant);
+        for _ in 0..self.domains.len() {
+            let Some(id) = next else {
+                return false;
+            };
+            if id == ancestor {
+                return true;
+            }
+            next = self.parent_of(id);
+        }
+        false
+    }
+
+    fn validate_hierarchy(&self) -> Result<(), IrqError> {
+        for record in &self.domains {
+            if record.domain.parent == Some(record.domain.id) {
+                return Err(IrqError::InvalidIrq);
+            }
+            let mut next = record.domain.parent;
+            let mut depth = 0;
+            while let Some(parent) = next {
+                if !self.contains(parent) {
+                    return Err(IrqError::InvalidIrq);
+                }
+                if parent == record.domain.id {
+                    return Err(IrqError::InvalidIrq);
+                }
+                next = self.parent_of(parent);
+                depth += 1;
+                if depth > self.domains.len() {
+                    return Err(IrqError::InvalidIrq);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 static IRQ_DOMAINS: RawSpinLock<IrqDomainTable> = RawSpinLock::new(IrqDomainTable::new());
@@ -134,6 +186,22 @@ pub(super) fn irq_domains() -> RawSpinLockIrqSaveGuard<'static, IrqDomainTable> 
 pub fn with_irq_domains_locked_for_test<T>(f: impl FnOnce() -> T) -> T {
     let _guard = irq_domains();
     f()
+}
+
+/// Tests whether `ancestor` and `descendant` are registered and `ancestor`
+/// strictly contains `descendant` in one registry acquisition.
+pub(super) fn is_strict_ancestor(ancestor: IrqDomainId, descendant: IrqDomainId) -> bool {
+    irq_domains().is_strict_ancestor(ancestor, descendant)
+}
+
+/// Checks that every registered domain has a complete, acyclic parent chain.
+pub(super) fn validate_hierarchy() -> Result<(), IrqError> {
+    irq_domains().validate_hierarchy()
+}
+
+/// Returns every registered domain for boot route-table publication.
+pub(super) fn all_domains() -> Vec<IrqDomain> {
+    snapshot_domains(|_| true)
 }
 
 /// Registers one controller root domain.
@@ -256,14 +324,6 @@ fn snapshot_domains(predicate: impl Fn(&IrqDomainRecord) -> bool) -> Vec<IrqDoma
         .collect()
 }
 
-/// Tests whether `id` names a domain of `kind`.
-///
-/// This is a control-plane helper. Hard-IRQ entry paths must use the identity
-/// carried by the claimed endpoint instead of querying the registry.
-pub fn domain_is_kind(id: IrqDomainId, kind: IrqDomainKind) -> bool {
-    domain_by_id(id).is_some_and(|domain| domain.kind == kind)
-}
-
 /// Seals static root registration after the PreKernel probe stage.
 ///
 /// Runtime child registration stays available; repeated calls are idempotent.
@@ -309,11 +369,29 @@ pub(crate) fn with_intc_by_domain<R>(
     with_checked_intc(&device, domain, f)
 }
 
+/// Resolves the domain once, applies `filter` to that registered record before
+/// touching rdrive, and runs `f` under the controller lock.
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn with_intc_by_domain_filtered<R>(
+    domain: IrqDomainId,
+    filter: impl FnOnce(Option<&IrqDomain>) -> bool,
+    f: impl FnOnce(&mut Intc) -> Result<R, IrqError>,
+) -> Result<R, IrqError> {
+    let record = domain_by_id(domain);
+    if !filter(record.as_ref()) {
+        return Err(IrqError::InvalidIrq);
+    }
+    let record = record.ok_or(IrqError::Unsupported)?;
+    let device = rdrive::get::<Intc>(record.owner).map_err(|_| IrqError::Unsupported)?;
+    with_checked_intc(&device, domain, f)
+}
+
 #[cfg(test)]
 pub(super) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(super) fn reset_for_test() {
+    super::route::reset_for_test();
     *irq_domains() = IrqDomainTable::new();
 }
 

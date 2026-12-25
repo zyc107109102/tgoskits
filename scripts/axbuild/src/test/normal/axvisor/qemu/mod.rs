@@ -16,7 +16,7 @@ use super::{
         CaseSource, discover_qemu_cases, discover_test_group_names, list_all_qemu_cases,
         list_all_qemu_cases_with_archs, suite_roots_label,
     },
-    initramfs::prepare_configured_busybox_initramfs,
+    initramfs::{PreparedBusyboxInitramfs, prepare_configured_busybox_initramfs},
     parse_target,
     types::PreparedAxvisorQemuCase,
 };
@@ -27,6 +27,12 @@ use crate::{
 };
 
 const VCPU_RUNTIME_ERROR: &str = r"VM\[\d+\] run VCpu\[\d+\] get error";
+
+struct CaseRunInputs<'a> {
+    asset_config: &'a test_case::CaseAssetConfig,
+    web_ui_dist: Option<&'a Path>,
+    busybox_initramfs: Option<&'a PreparedBusyboxInitramfs>,
+}
 
 impl Axvisor {
     pub(crate) async fn test_qemu(&mut self, args: ArgsTestQemu) -> anyhow::Result<()> {
@@ -313,7 +319,7 @@ impl Axvisor {
                     )
                     .await?;
                 }
-                prepare_configured_busybox_initramfs(
+                let busybox_initramfs = prepare_configured_busybox_initramfs(
                     &case_request,
                     &inputs,
                     &build_group.cargo,
@@ -323,13 +329,17 @@ impl Axvisor {
                 .await?;
                 let digest = sha2::Sha256::digest(std::fs::read(case_artifact.build_artifact)?);
                 println!("Axvisor kernel sha256={digest:x} case={case_name}");
+                let run_inputs = CaseRunInputs {
+                    asset_config: &asset_config,
+                    web_ui_dist: web_ui_dist.as_deref(),
+                    busybox_initramfs: busybox_initramfs.as_ref(),
+                };
                 self.run_qemu_case(
                     &case_request,
                     &build_group.cargo,
                     case,
                     case_artifact.build_artifact,
-                    &asset_config,
-                    web_ui_dist.as_deref(),
+                    &run_inputs,
                 )
                 .await
             }
@@ -461,8 +471,7 @@ impl Axvisor {
         &mut self,
         request: &ResolvedAxvisorRequest,
         case: &PreparedAxvisorQemuCase,
-        asset_config: &test_case::CaseAssetConfig,
-        web_ui_dist: Option<&Path>,
+        run_inputs: &CaseRunInputs<'_>,
     ) -> anyhow::Result<(QemuConfig, test_case::PreparedCaseAssets)> {
         let mut qemu = case.qemu.clone();
         let inputs = crate::axvisor::bundle::case_inputs(&case.case.case.case_dir)?;
@@ -472,12 +481,22 @@ impl Axvisor {
             .join("axbuild/axvisor/host-initramfs")
             .join(&request.arch)
             .join(format!("{}.cpio", case.case.case.name.replace('/', "-")));
-        crate::axvisor::bundle::attach(
+        let asset_overrides = run_inputs
+            .busybox_initramfs
+            .map(|prepared| {
+                vec![(
+                    prepared.configured_path.clone(),
+                    prepared.temporary.path().to_path_buf(),
+                )]
+            })
+            .unwrap_or_default();
+        crate::axvisor::bundle::attach_with_overrides(
             &request.vmconfigs,
             inputs.vm_configs.is_some(),
-            web_ui_dist,
+            run_inputs.web_ui_dist,
             &bundle_path,
             &mut qemu.boot.initramfs,
+            &asset_overrides,
         )?;
         test_qemu::apply_timeout_scale(&mut qemu);
         if !qemu
@@ -500,7 +519,7 @@ impl Axvisor {
             &request.target,
             &case.case.case,
             rootfs_path,
-            asset_config.clone(),
+            run_inputs.asset_config.clone(),
         )
         .await?;
         if !rootfs::diskless_explicit_qemu(&qemu, true, false) {
@@ -519,12 +538,11 @@ impl Axvisor {
         cargo: &Cargo,
         case: &PreparedAxvisorQemuCase,
         kernel: &Path,
-        asset_config: &test_case::CaseAssetConfig,
-        web_ui_dist: Option<&Path>,
+        run_inputs: &CaseRunInputs<'_>,
     ) -> anyhow::Result<()> {
         let prepare_started = Instant::now();
         let (mut qemu, prepared_assets) = self
-            .load_qemu_case_config(request, case, asset_config, web_ui_dist)
+            .load_qemu_case_config(request, case, run_inputs)
             .await?;
         let symbol_initramfs = crate::execution::qemu::prepare_qemu_initramfs_with_symbols(
             &qemu,

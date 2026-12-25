@@ -4,10 +4,7 @@
 //! device reaching its interrupt handler. A build group can therefore request
 //! a small BusyBox initramfs generated from the managed architecture rootfs.
 
-use std::{
-    fs,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, ensure};
 use ostool::build::config::Cargo;
@@ -713,15 +710,27 @@ fn init_script() -> Vec<u8> {
         .into_bytes()
 }
 
+#[derive(Debug)]
+pub(crate) struct PreparedBusyboxInitramfs {
+    pub(crate) configured_path: PathBuf,
+    pub(crate) temporary: tempfile::NamedTempFile,
+}
+
 pub(crate) async fn prepare_configured_busybox_initramfs(
     request: &ResolvedAxvisorRequest,
     inputs: &crate::axvisor::bundle::ResourceInputs,
     cargo: &Cargo,
     workspace_root: &Path,
     target_dir: &Path,
-) -> anyhow::Result<()> {
-    if let Some(configured_output) = inputs.busybox_initramfs.as_deref() {
+) -> anyhow::Result<Option<PreparedBusyboxInitramfs>> {
+    let prepared = if let Some(configured_output) = inputs.busybox_initramfs.as_deref() {
         let output_path = resolve_output_path(workspace_root, configured_output, OUTPUT_ENV)?;
+        let output_directory = output_path.parent().with_context(|| {
+            format!(
+                "initramfs output path has no parent: {}",
+                output_path.display()
+            )
+        })?;
         let rootfs_path =
             match configured_rootfs_image_path(cargo, workspace_root, target_dir, &request.arch)? {
                 Some(path) => path,
@@ -734,37 +743,31 @@ pub(crate) async fn prepare_configured_busybox_initramfs(
                 }
             };
         let init = init_script();
-        let prepare =
-            || busybox::prepare(&rootfs_path, &output_path, &request.arch, &init, APPLETS);
-        if let Err(first_error) = prepare() {
-            // A managed image may have been left partially extracted by an
-            // interrupted runner. Rebuild only that owned path; never remove
-            // an explicit user supplied rootfs.
-            let managed_path =
-                rootfs::managed_rootfs_path(request, workspace_root, target_dir, None)?;
-            if managed_path.as_deref() != Some(rootfs_path.as_path()) {
-                return Err(first_error);
-            }
-            fs::remove_file(&rootfs_path).with_context(|| {
-                format!(
-                    "failed to remove invalid managed rootfs {} after initramfs preparation failed",
-                    rootfs_path.display()
-                )
-            })?;
-            rootfs::ensure_qemu_assets_ready(request, workspace_root, target_dir, None).await?;
-            prepare().with_context(|| {
-                format!(
-                    "managed rootfs {} remained invalid after re-extraction (initial error: \
-                     {first_error:#})",
-                    rootfs_path.display()
-                )
-            })?;
-        }
+        let temporary = busybox::prepare_temporary(
+            &rootfs_path,
+            output_directory,
+            &request.arch,
+            &init,
+            APPLETS,
+        )
+        .with_context(|| {
+            format!(
+                "failed to prepare configured Axvisor BusyBox initramfs from rootfs {}",
+                rootfs_path.display()
+            )
+        })?;
         println!(
-            "prepared Axvisor QEMU test initramfs: {}",
-            output_path.display()
+            "prepared Axvisor QEMU test initramfs: {} (temporary {})",
+            output_path.display(),
+            temporary.path().display()
         );
-    }
+        Some(PreparedBusyboxInitramfs {
+            configured_path: output_path,
+            temporary,
+        })
+    } else {
+        None
+    };
     if let Some(configured_output) = inputs.ovmf_firmware.as_deref() {
         ensure!(
             request.arch == "x86_64",
@@ -774,7 +777,7 @@ pub(crate) async fn prepare_configured_busybox_initramfs(
         let evidence = super::ovmf::prepare_x86_ovmf(&output_path).await?;
         println!("{evidence}");
     }
-    Ok(())
+    Ok(prepared)
 }
 
 fn resolve_output_path(
@@ -805,6 +808,98 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[cfg(unix)]
+    fn write_busybox_rootfs(image: &Path, seed: &Path) {
+        fs::create_dir_all(seed.join("bin")).unwrap();
+        fs::create_dir_all(seed.join("lib")).unwrap();
+        fs::write(seed.join("bin/busybox"), b"busybox").unwrap();
+        fs::write(seed.join("lib/ld-musl-riscv64.so.1"), b"loader").unwrap();
+        let file = fs::File::create(image).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        let status = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-d"])
+            .arg(seed)
+            .arg(image)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfs.ext4 failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_busybox_failure_preserves_shared_rootfs() {
+        let root = tempdir().unwrap();
+        let workspace_root = root.path();
+        let target_dir = workspace_root.join("target");
+        let rootfs = target_dir.join("axbuild/rootfs/rootfs-riscv64-alpine.img");
+        fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        write_busybox_rootfs(&rootfs, &root.path().join("rootfs-seed"));
+        let rootfs_before = fs::read(&rootfs).unwrap();
+
+        let blocked = workspace_root.join("tmp/blocked-initramfs");
+        fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        fs::write(&blocked, b"blocked").unwrap();
+
+        let target = "riscv64gc-unknown-none-elf";
+        let mut config = crate::axvisor::config::AxvisorConfig::default();
+        config.common.target = Some(target.to_string());
+        let runtime_env = ax_config::RuntimeEnv::default();
+        let runtime = ax_config::resolve_runtime(
+            config.common.max_cpu_num,
+            config.common.runtime,
+            &runtime_env,
+        )
+        .unwrap();
+        let request = ResolvedAxvisorRequest {
+            package: crate::axvisor::build::AXVISOR_PACKAGE.to_string(),
+            axvisor_dir: workspace_root.join("os/axvisor"),
+            arch: "riscv64".to_string(),
+            target: target.to_string(),
+            smp: None,
+            debug: false,
+            source: crate::build::ConfigSource::Custom,
+            config,
+            runtime,
+            runtime_env,
+            environment_features: Vec::new(),
+            qemu_config: None,
+            uboot_config: None,
+            vmconfigs: Vec::new(),
+        };
+        let mut cargo = Cargo::default();
+        cargo.env.insert(
+            ROOTFS_IMAGE_ENV.to_string(),
+            "rootfs-riscv64-alpine.img".to_string(),
+        );
+        let inputs = crate::axvisor::bundle::ResourceInputs {
+            busybox_initramfs: Some("tmp/blocked-initramfs/initramfs.cpio.gz".into()),
+            ..Default::default()
+        };
+
+        let error = prepare_configured_busybox_initramfs(
+            &request,
+            &inputs,
+            &cargo,
+            workspace_root,
+            &target_dir,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("failed to prepare configured Axvisor BusyBox initramfs"),
+            "{message}"
+        );
+        assert!(rootfs.is_file(), "shared rootfs must remain available");
+        assert_eq!(fs::read(&rootfs).unwrap(), rootfs_before);
+        assert!(blocked.is_file());
+        assert!(
+            !workspace_root
+                .join("tmp/blocked-initramfs/initramfs.cpio.gz")
+                .exists()
+        );
+    }
 
     #[test]
     fn configured_output_must_stay_inside_workspace() {

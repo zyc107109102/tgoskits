@@ -6,6 +6,7 @@ use core::{
 use std::sync::Arc;
 
 use ax_driver::block::{PlatformBlockDevice, RdifBlockDevice};
+use ax_hal::irq::{CpuId, IrqAffinity};
 use ax_std as std;
 use dma_api::{CpuDmaBuffer, DmaDirection};
 use rdif_block::{
@@ -35,9 +36,9 @@ impl CompletionSink for Requests {
 }
 
 fn read_request(queue: &dyn HardwareQueue) -> OwnedRequest {
-    let device = axklib::dma::device(queue.info().limits.dma);
+    let device = queue.dma();
     let buffer = CpuDmaBuffer::new_zero(
-        &device,
+        device,
         NonZeroUsize::new(512).unwrap(),
         512,
         DmaDirection::FromDevice,
@@ -125,6 +126,21 @@ pub fn run() -> crate::TestResult {
     let socket1_cpu_mask = socket1_cpus
         .into_iter()
         .fold(0, |mask, cpu| mask | (1usize << cpu));
+    let reachable = ax_hal::irq::reachable_cpus(irq).expect("query PLIC1 reachable CPUs");
+    for &cpu in &socket1_cpus {
+        assert!(
+            reachable.contains(CpuId(cpu)),
+            "PLIC1 must be able to reach socket1 logical CPU {cpu}"
+        );
+    }
+    for cpu in 0..someboot::smp::cpu_count() {
+        if !socket1_cpus.contains(&cpu) {
+            assert!(
+                !reachable.contains(CpuId(cpu)),
+                "PLIC1 must not report logical CPU {cpu} as reachable"
+            );
+        }
+    }
     let pending = Arc::new(AtomicBool::new(false));
     let irq_count = Arc::new(AtomicUsize::new(0));
     let irq_cpu_mask = Arc::new(AtomicUsize::new(0));
@@ -146,6 +162,19 @@ pub fn run() -> crate::TestResult {
         axklib::irq::IrqReturn::Handled
     })
     .expect("register VirtIO block IRQ");
+    assert_eq!(
+        ax_hal::irq::reachable_cpus(irq).expect("query PLIC1 reachable CPUs"),
+        reachable,
+        "VirtIO registration must not change PLIC1 reachability"
+    );
+    match ax_hal::irq::effective_affinity(handle).expect("query VirtIO block IRQ target") {
+        IrqAffinity::Fixed(cpu) => assert!(
+            socket1_cpus.contains(&cpu.0),
+            "VirtIO block IRQ target CPU {} is outside socket1 {socket1_cpus:?}",
+            cpu.0
+        ),
+        IrqAffinity::Any => {}
+    }
 
     for request_index in 0..2 {
         let previous_irq_count = irq_count.load(Ordering::Acquire);

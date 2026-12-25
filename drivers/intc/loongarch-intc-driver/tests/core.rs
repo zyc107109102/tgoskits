@@ -39,8 +39,12 @@ fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
     assert_eq!(iocsr.read_u64(EIO_BOUNCE + 8), u64::MAX);
 
     let vector = EioVector::new(65).unwrap();
+    let writes_before_read = iocsr.writes().len();
+    assert_eq!(parts.controller.is_enabled(vector), Ok(false));
+    assert_eq!(iocsr.writes().len(), writes_before_read);
     parts.controller.set_enabled(vector, true).unwrap();
     assert_eq!(iocsr.read_u64(EIO_ENABLE + 8), 1 << 1);
+    assert_eq!(parts.controller.is_enabled(vector), Ok(true));
     assert!(iocsr.writes().contains(&IocsrWrite::U64 {
         offset: EIO_BOUNCE + 8,
         value: u64::MAX,
@@ -70,6 +74,7 @@ fn eio_routes_vectors_and_preserves_interrupts_raised_during_service() {
 
     parts.controller.set_enabled(vector, false).unwrap();
     assert_eq!(iocsr.read_u64(EIO_ENABLE + 8), 0);
+    assert_eq!(parts.controller.is_enabled(vector), Ok(false));
 }
 
 #[test]
@@ -90,6 +95,12 @@ fn eio_rejects_invalid_counts_and_instance_out_of_range_vectors() {
         parts
             .controller
             .set_enabled(EioVector::new(200).unwrap(), true),
+        Err(IntcError::OutsideConfiguredRange { .. })
+    ));
+    assert!(matches!(
+        parts
+            .controller
+            .is_enabled(EioVector::new(200).unwrap()),
         Err(IntcError::OutsideConfiguredRange { .. })
     ));
 }
@@ -117,6 +128,9 @@ fn pch_detects_identity_configures_input_and_maps_external_vector() {
     assert_eq!(mmio.read::<u32>(PCH_POLARITY + 4), 0);
 
     let input = PchInput::new(33).unwrap();
+    let mask_before_read = mmio.read::<u32>(PCH_MASK + 4);
+    assert_eq!(parts.controller.is_enabled(input), Ok(false));
+    assert_eq!(mmio.read::<u32>(PCH_MASK + 4), mask_before_read);
     parts
         .controller
         .configure_input(input, PchIrqTrigger::Edge, PchIrqPolarity::ActiveLow)
@@ -127,6 +141,7 @@ fn pch_detects_identity_configures_input_and_maps_external_vector() {
 
     parts.controller.set_enabled(input, true).unwrap();
     assert_eq!(mmio.read::<u32>(PCH_MASK + 4), !(1 << 1));
+    assert_eq!(parts.controller.is_enabled(input), Ok(true));
     assert_eq!(
         parts
             .cpu_interface
@@ -143,6 +158,7 @@ fn pch_detects_identity_configures_input_and_maps_external_vector() {
 
     parts.controller.set_enabled(input, false).unwrap();
     assert_eq!(mmio.read::<u32>(PCH_MASK + 4), u32::MAX);
+    assert_eq!(parts.controller.is_enabled(input), Ok(false));
 }
 
 #[test]
@@ -157,6 +173,14 @@ fn pch_rejects_small_mmio_and_invalid_vector_ranges() {
     let mmio = test_mmio(0, &mut tiny);
     let error = PchPicParts::new(mmio, PchPicConfig::new(0, 1, 0).unwrap()).unwrap_err();
     assert!(matches!(error, IntcError::MmioTooSmall { .. }));
+
+    let mut backing = [0u64; 128];
+    let mmio = test_mmio(0x1000_0000, &mut backing);
+    let parts = PchPicParts::new(mmio, PchPicConfig::new(0, 16, 0).unwrap()).unwrap();
+    assert!(matches!(
+        parts.controller.is_enabled(PchInput::new(16).unwrap()),
+        Err(IntcError::OutsideConfiguredRange { .. })
+    ));
 }
 
 #[test]
@@ -181,11 +205,15 @@ fn lio_initializes_routes_and_shares_only_enabled_snapshot_with_cpu_interface() 
     assert_eq!(regs.read::<u32>(LIO_POLARITY), 0);
 
     let input = LioInput::new(5).unwrap();
+    let registers_before_read = registers;
+    assert!(!parts.controller.is_enabled(input));
+    assert_eq!(registers, registers_before_read);
     isr.write(0, 1u32 << 5);
     assert_eq!(parts.cpu_interface.claim(line3), None);
 
     parts.controller.set_enabled(input, true);
     assert_eq!(regs.read::<u32>(LIO_ENABLE), 1 << 5);
+    assert!(parts.controller.is_enabled(input));
     assert_eq!(parts.cpu_interface.claim(line3), Some(input));
     assert_eq!(parts.cpu_interface.claim(CpuIrqLine::new(4).unwrap()), None);
 
@@ -195,6 +223,7 @@ fn lio_initializes_routes_and_shares_only_enabled_snapshot_with_cpu_interface() 
 
     parts.controller.set_enabled(input, false);
     assert_eq!(regs.read::<u32>(LIO_DISABLE), 1 << 5);
+    assert!(!parts.controller.is_enabled(input));
     assert_eq!(parts.cpu_interface.claim(line3), None);
 }
 

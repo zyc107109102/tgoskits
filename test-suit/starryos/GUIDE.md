@@ -638,6 +638,11 @@ Board 用例目录结构：
 `starry/config/presets/` 中的同名静态预设取得 target。如果当前 build wrapper 下存在匹配的
 `build-<target>.toml`，则优先使用 test-suit 中的构建配置。发现时读取的 typed 输入随分组传到构建阶段，不因需要 target 而重新读文件。
 
+板测 case 目录也可放置 `host-initramfs.toml`，用 `[busybox]` 段声明相对该目录的 `init`
+脚本与 `applets` 列表。axbuild 每次启动前从共享 managed rootfs 生成临时 BusyBox 基础
+initramfs，并追加本次构建的临时 AXBT/AXKS 符号副本；不写固定产物，也不修改 rootfs。
+显式 `shared_boot` 批次要求各成员该 `[busybox]` 输入一致，否则拆为独立启动。
+
 板测需要在运行时下载 case 资产时，可在 typed TOML 配置中声明相对于
 `board-<board>.toml` 所在目录的文件：
 

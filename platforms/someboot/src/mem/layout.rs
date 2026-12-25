@@ -300,7 +300,7 @@ pub fn plan_layout(
     cpu_area_phys: Range<usize>,
 ) -> Result<BootLayout, LayoutError> {
     validate_constraints(constraints)?;
-    let ram_window = validate_ram(ram)?;
+    let ram_window = validate_ram(ram, constraints.page_size)?;
     let image_extent = mapping_extent(image_phys, constraints.page_size, "kernel image")?;
     let cpu_area_extent = mapping_extent(cpu_area_phys, constraints.page_size, "CPU area")?;
     validate_reservations(ram, &image_extent, &cpu_area_extent)?;
@@ -333,10 +333,11 @@ fn validate_constraints(constraints: &ArchLayoutConstraints) -> Result<(), Layou
 
 /// Validates the RAM list and returns its physical span.
 ///
-/// An empty list is rejected: the image and CPU area still have to be
-/// contained in real memory, and a planner that accepts them without any RAM
-/// would silently produce mappings that no page-table code can honour.
-fn validate_ram(ram: &[Range<usize>]) -> Result<Range<usize>, LayoutError> {
+/// The current firmware map is normalized to complete pages before planning:
+/// RAM is rounded inward while exclusions and forbidden pages are rounded
+/// outward. The planner therefore rejects incomplete or misaligned entries
+/// instead of duplicating that alignment with a different direction.
+fn validate_ram(ram: &[Range<usize>], page_size: usize) -> Result<Range<usize>, LayoutError> {
     if ram.is_empty() {
         return Err(LayoutError::EmptyRam);
     }
@@ -344,6 +345,8 @@ fn validate_ram(ram: &[Range<usize>]) -> Result<Range<usize>, LayoutError> {
     let mut max = 0usize;
     for (index, range) in ram.iter().enumerate() {
         validate_range(range, "RAM range")?;
+        validate_alignment(range.start, page_size, "RAM range")?;
+        validate_alignment(range.end, page_size, "RAM range end")?;
         for other in ram.iter().skip(index + 1) {
             if let Some(overlap) = intersection(range, other) {
                 return Err(LayoutError::OverlappingRam {
@@ -378,6 +381,11 @@ fn image_mapping(
     constraints: &ArchLayoutConstraints,
     image_extent: &Range<usize>,
 ) -> Result<LinearMapping, LayoutError> {
+    validate_alignment(
+        constraints.image_virt_start,
+        constraints.page_size,
+        "kernel image",
+    )?;
     let image = LinearMapping::new(
         image_extent.start,
         constraints.image_virt_start,
@@ -399,6 +407,7 @@ fn direct_map_window(
     let Some(base) = constraints.direct_map_virt_start else {
         return Ok(None);
     };
+    validate_alignment(base, constraints.page_size, "RAM direct map")?;
     let ram_max = ram_window.end;
     let virt_end = base
         .checked_add(ram_max)
@@ -475,6 +484,7 @@ fn cpu_area_mapping(
         Some(offset) => {
             // The alias covers only the reserved CPU extent; it does not create
             // a general `offset + physical address` window.
+            validate_alignment(offset, constraints.page_size, "CPU area alias")?;
             let virt_start =
                 offset
                     .checked_add(cpu_area_extent.start)
@@ -504,6 +514,11 @@ fn validate_cpu_area_mapping(
     cpu_area: &LinearMapping,
     ram: &[Range<usize>],
 ) -> Result<(), LayoutError> {
+    validate_alignment(
+        cpu_area.virt_range().start,
+        constraints.page_size,
+        "CPU area",
+    )?;
     validate_canonical(
         cpu_area.virt_range(),
         constraints.canonical_half_bits,
@@ -548,6 +563,17 @@ fn validate_range(range: &Range<usize>, what: &'static str) -> Result<(), Layout
         return Err(LayoutError::InvalidRange { what });
     }
     Ok(())
+}
+
+fn validate_alignment(
+    address: usize,
+    page_size: usize,
+    what: &'static str,
+) -> Result<(), LayoutError> {
+    if address.is_multiple_of(page_size) {
+        return Ok(());
+    }
+    Err(LayoutError::MisalignedRange { what, address })
 }
 
 fn mapping_extent(
@@ -1062,4 +1088,93 @@ mod tests {
             Err(LayoutError::EmptyRam)
         );
     }
+
+    #[test]
+    fn layout_rejects_misaligned_ram_and_virtual_windows() {
+        const ALIAS: usize = 0xffff_ffd0_0000_0000;
+        let ram = [0x8000_0000..0x8800_0000];
+        let layout = constraints(Some(PAGE_OFFSET), None);
+
+        assert_eq!(
+            plan_layout(
+                &layout,
+                &[0x8000_0100..0x8800_0000],
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0000),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "RAM range",
+                address: 0x8000_0100,
+            })
+        );
+        assert_eq!(
+            plan_layout(
+                &layout,
+                &[0x8000_0000..0x8800_0f00],
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0000),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "RAM range end",
+                address: 0x8800_0f00,
+            })
+        );
+
+        let mut bad_image = layout.clone();
+        bad_image.image_virt_start += 0x800;
+        assert_eq!(
+            plan_layout(
+                &bad_image,
+                &ram,
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0000),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "kernel image",
+                address: IMAGE_VADDR + 0x800,
+            })
+        );
+
+        let mut bad_direct = constraints(None, None);
+        bad_direct.direct_map_virt_start = Some(PAGE_OFFSET + 0x800);
+        assert_eq!(
+            plan_layout(
+                &bad_direct,
+                &ram,
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0000),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "RAM direct map",
+                address: PAGE_OFFSET + 0x800,
+            })
+        );
+
+        assert_eq!(
+            plan_layout(
+                &constraints(None, Some(ALIAS + 0x800)),
+                &ram,
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0000),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "CPU area alias",
+                address: ALIAS + 0x800,
+            })
+        );
+
+        assert_eq!(
+            plan_layout(
+                &layout,
+                &ram,
+                image_at(0x8020_0000),
+                cpu_area_at(0x8040_0800),
+            ),
+            Err(LayoutError::MisalignedRange {
+                what: "CPU area",
+                address: 0x8040_0800,
+            })
+        );
+    }
+
 }

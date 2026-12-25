@@ -1,5 +1,7 @@
 //! AArch64 platform integration for the GIC and ARM generic timer.
 
+use irq_framework::{CpuMask, IrqLineState};
+
 use crate::{
     common::PlatOp,
     irq::{HwIrq, IrqError, IrqId, IrqSource},
@@ -46,6 +48,20 @@ impl PlatOp for Plat {
             return Err(IrqError::InvalidIrq);
         }
         gic::irq_set_affinity(irq, affinity)
+    }
+
+    fn irq_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+        if !is_gic_domain(irq.domain) {
+            return Err(IrqError::InvalidIrq);
+        }
+        gic::irq_line_state(irq)
+    }
+
+    fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        if !is_gic_domain(irq.domain) {
+            return Err(IrqError::InvalidIrq);
+        }
+        gic::irq_reachable_cpus(irq)
     }
 
     fn send_ipi(irq: IrqId, target: crate::irq::IpiTarget) -> Result<(), IrqError> {

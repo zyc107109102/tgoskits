@@ -1,20 +1,17 @@
 //! RISC-V platform integration for CPU-local, PLIC, AIA, and timer interrupts.
 
+use irq_framework::{CpuMask, IrqLineState};
+
 use crate::{
     common::PlatOp,
     irq::{CPU_LOCAL_IRQ_DOMAIN, HwIrq, IrqError, IrqId, IrqSource},
 };
 
-pub(crate) mod plic_control;
-
 mod aia;
 mod irq;
 mod plic;
 
-use crate::irq_routing::{
-    RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_local_irq_raw,
-    riscv_resolve_controller_line,
-};
+use crate::irq_routing::{RISCV_S_SOFT_CAUSE, riscv_local_irq_raw, riscv_resolve_controller_line};
 
 /// RISC-V platform operations used by the generic IRQ framework.
 pub struct Plat;
@@ -66,14 +63,6 @@ fn cpu_hart_from_intc(
         .ok_or_else(|| OnProbeError::other("RISC-V interrupt controller CPU has no valid hart ID"))
 }
 
-fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
-    if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
-        Ok(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
-    } else {
-        Err(IrqError::InvalidIrq)
-    }
-}
-
 impl PlatOp for Plat {
     type ActiveIrq = irq::ActiveIrq;
 
@@ -81,20 +70,28 @@ impl PlatOp for Plat {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return irq::local_irq_set_enable(riscv_local_irq_raw(irq)?, enable);
         }
-        if irq::is_external_domain(irq.domain) {
-            return crate::irq::set_controller_irq_enabled(irq, enable);
-        }
-        Err(IrqError::InvalidIrq)
+        irq::with_external_intc(irq.domain, |intc| intc.set_enabled(irq, enable))
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
         if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
             return Err(IrqError::Unsupported);
         }
-        if irq::is_external_domain(irq.domain) {
-            return crate::irq::set_controller_irq_affinity(irq, affinity);
+        irq::with_external_intc(irq.domain, |intc| intc.set_affinity(irq, affinity))
+    }
+
+    fn irq_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
         }
-        Err(IrqError::InvalidIrq)
+        irq::with_external_intc(irq.domain, |intc| intc.line_state(irq))
+    }
+
+    fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        if irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        irq::with_external_intc(irq.domain, |intc| intc.reachable_cpus(irq))
     }
 
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq> {
@@ -118,23 +115,9 @@ impl PlatOp for Plat {
     }
 
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError> {
-        riscv_resolve_controller_line(source, || {
-            matches!(
-                source,
-                IrqSource::ControllerLine { domain, .. } if irq::is_external_domain(domain)
-            )
-        })?;
-        match source {
-            IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
-                checked_cpu_local_irq(hwirq)
-            }
-            IrqSource::ControllerLine { domain, hwirq } => {
-                let irq = IrqId::new(domain, hwirq);
-                crate::irq::validate_controller_irq(irq)?;
-                Ok(irq)
-            }
-            IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => unreachable!(),
-        }
+        riscv_resolve_controller_line(source, |irq| {
+            irq::with_external_intc(irq.domain, |intc| intc.validate_irq(irq))
+        })
     }
 
     fn secondary_init() {}

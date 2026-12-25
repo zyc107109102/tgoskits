@@ -1,6 +1,10 @@
 //! Supervisor APLIC route ownership and source register transactions.
 use alloc::{vec, vec::Vec};
 
+#[cfg(target_arch = "riscv64")]
+use irq_framework::CpuMask;
+#[cfg(any(test, target_arch = "riscv64"))]
+use irq_framework::{CpuId, IrqLineState};
 use rdif_intc::Trigger;
 use riscv_aia_driver::{Aplic, AplicSource, ImsicIdentity, MsiTarget, SourceMode};
 
@@ -48,6 +52,18 @@ impl<'a> AplicMsiRoutes<'a> {
 
     pub(crate) fn irq_id(&self, source: AplicSource) -> IrqId {
         IrqId::new(self.domain, HwIrq(source.get()))
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    pub(crate) fn reachable_cpus(&self) -> Result<CpuMask, IrqError> {
+        let mut mask = CpuMask::empty();
+        for (cpu, _) in self.topology.target_by_cpu.iter().enumerate() {
+            if cpu >= u128::BITS as usize {
+                return Err(IrqError::Unsupported);
+            }
+            mask.insert(CpuId(cpu));
+        }
+        Ok(mask)
     }
 
     fn target(&self, source: AplicSource, affinity: IrqAffinity) -> Result<MsiTarget, IrqError> {
@@ -268,6 +284,19 @@ impl<'a> AplicState<'a> {
                 .expect("enabled source already passed hardware configuration");
         }
     }
+
+    #[cfg(any(test, target_arch = "riscv64"))]
+    pub(crate) fn line_state(&self, source: AplicSource) -> IrqLineState {
+        let config = self.sources[source.get() as usize].config();
+        let enabled = matches!(self.sources[source.get() as usize], SourceState::Enabled(_));
+        // APLIC has no hardware "any CPU" encoding: `Any` selects logical
+        // CPU 0 when deriving the target, so report the actual fixed CPU that
+        // the authoritative config will program.
+        IrqLineState {
+            affinity: IrqAffinity::Fixed(CpuId(logical_cpu(config.affinity))),
+            enabled,
+        }
+    }
 }
 
 fn source_mode(trigger: Trigger) -> Result<SourceMode, IrqError> {
@@ -335,19 +364,58 @@ mod tests {
         let mut rearmed = [MARKER; WINDOW_WORDS];
         {
             let mut state = AplicState::new(registers(&mut configured), routes.usable_sources);
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: IrqAffinity::Fixed(CpuId(0)),
+                    enabled: false,
+                }
+            );
+            state
+                .set_affinity(&routes, source, IrqAffinity::Fixed(CpuId(0)))
+                .unwrap();
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: IrqAffinity::Fixed(CpuId(0)),
+                    enabled: false,
+                }
+            );
             state.disable(source);
             state
                 .configure(&routes, source, Some(Trigger::EdgeRising))
                 .unwrap();
             state.set_affinity(&routes, source, CPU_1).unwrap();
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: false,
+                }
+            );
             assert_eq!(state.enable_target_cpu(source), Some(1));
             state.enable(&routes, source).unwrap();
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: true,
+                }
+            );
             // Swap the exclusive test window so each subsequent group of
             // operations leaves a distinct register-write witness.
             state.registers = registers(&mut already_enabled);
             assert_eq!(state.enable_target_cpu(source), None);
             state.enable(&routes, source).unwrap();
             state.configure(&routes, source, None).unwrap();
+            assert_eq!(state.set_affinity(&routes, source, CPU_1), Ok(()));
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: true,
+                }
+            );
             assert_eq!(
                 state.set_affinity(&routes, source, IrqAffinity::Any),
                 Err(IrqError::Busy)
@@ -358,6 +426,21 @@ mod tests {
             );
             state.complete(source);
             state.disable(source);
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: false,
+                }
+            );
+            assert_eq!(state.set_affinity(&routes, source, CPU_1), Ok(()));
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: false,
+                }
+            );
 
             state.registers = registers(&mut masked);
             state.disable(source);
@@ -366,6 +449,13 @@ mod tests {
                 .configure(&routes, source, Some(Trigger::EdgeRising))
                 .unwrap();
             state.set_affinity(&routes, source, CPU_1).unwrap();
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: false,
+                }
+            );
             assert_eq!(
                 state.set_affinity(&routes, source, IrqAffinity::Any),
                 Err(IrqError::Busy)
@@ -377,6 +467,13 @@ mod tests {
 
             state.registers = registers(&mut rearmed);
             state.enable(&routes, source).unwrap();
+            assert_eq!(
+                state.line_state(source),
+                IrqLineState {
+                    affinity: CPU_1,
+                    enabled: true,
+                }
+            );
         }
         assert_eq!(configured[1], SourceMode::EdgeRising as u32);
         assert_eq!(configured[TARGET_1], (2 << 18) | 1);

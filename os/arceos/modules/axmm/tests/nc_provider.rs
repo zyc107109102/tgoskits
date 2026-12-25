@@ -2,6 +2,9 @@
 //! architecture does not support direct-map conversion.
 #![cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
 
+#[path = "support/host_sync.rs"]
+mod host_sync;
+
 use core::num::NonZeroUsize;
 
 use ax_alloc::{PageRequest, UsageKind};

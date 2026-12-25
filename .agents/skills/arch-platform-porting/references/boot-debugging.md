@@ -313,7 +313,7 @@ RISC-V 主核直接入口 `kernel_entry` 在目标启用 F 扩展时，先在汇
 
 ### 启动资源和逐处理器状态的所有权
 
-AArch64、RISC-V 和 x86_64 在 `MappingPlan::select()` 中按候选内存图重新收集可映射 RAM，排除设备与 `NoMap` 区间。EFI 更新内存图或放弃串口预留后，不能沿用旧候选的布局。主核只在最终 `MappingPlan::build()` 中发布布局。调用 `publish_boot_layout` 时，同时保存传给 `plan_layout` 的 RAM 区间。重定位后，`try_virt_to_phys` 借用这些只读区间排除直接映射窗口中的空洞。排查缺页或 DMA 地址转换变慢时，确认每次转换都不会重新遍历设备树或固件内存图。
+AArch64、RISC-V 和 x86_64 在 `MappingPlan::select()` 中按当前候选内存图重新收集可映射 RAM（`visit_boot_ram()`），排除设备与 `NoMap` 区间：允许的 RAM 外边界按完整页向内取整，禁区和 `NoMap` 页按页向外拆分，映射不会越出固件 RAM 范围。EFI 更新内存图、改变串口预留或逐核区候选后，不能沿用旧候选的布局；候选失败会清除暂存布局和 AArch64 过渡页表状态。`plan_layout()` 校验 RAM 完整页对齐、映像/直映/CPU 区及别名页对齐、canonical 与内核地址空间窗口、预留包含关系和虚拟窗口重叠；直映包络可以跨过稀疏空洞，不代表其中每页都是 RAM。只有建表成功并安装页表后，`MappingPlan::build()` 才调用 `publish_boot_layout` 发布 `BootLayout` 和权威 RAM 区间。重定位后，`try_virt_to_phys` 借用这些只读区间并验证结果属于真实 RAM 区间，以排除直映空洞；排查缺页或 DMA 地址转换变慢时，确认每次转换都不会重新遍历设备树或固件内存图。
 
 启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
 
@@ -552,7 +552,7 @@ IMSIC 文件，再打开外部中断输入。中断入口按已选后端完成�
 配置某个来源时还需回读触发模式和 MSI 目标，确认监管者控制器接受了配置后才允许启用。
 硬件拒绝配置时保持屏蔽，并保留具体的触发模式和目标供下次启用时重试。
 完成电平中断后重新采样来源。关闭来源无法撤回已发送的 MSI，首次
-启用后固定目标 hart 和触发方式。PLIC 在原 context 完成领取的中断，继续支持延期完成。
+启用后固定目标 hart 和触发方式。PLIC 的控制事务与 claim/complete 共用驱动受控端口及其 source/enable-word 门；完成使用原 claim 携带的硬件 context，屏蔽状态下按优先级置零、临时使能、完成、清除并恢复的顺序执行，延期完成由不透明且唯一的 claim token 持有。
 
 运行时 XScale 绑定复用早期 UART 的寄存器布局和接收超时行为。时钟优先取非零的
 `clock-frequency`、core 时钟提供者和固定时钟。没有已知输入时钟时保留固件分频。
@@ -622,7 +622,7 @@ cargo xtask starry test board --board bananapi-k3 --server <板卡服务地址> 
 - 使用 `os/StarryOS/configs/board/rock-4d.dtb`，根兼容为 `radxa,rock-4d` 和 `rockchip,rk3576`。不得静默换成其他 RK3576 板卡的 U-Boot 驻留设备树。
 - 控制台为 `serial0`，UART0 地址 `0x2ad4_0000`，波特率 1,500,000，8-N-1。本地模板 `os/StarryOS/configs/board/rock-4d-uboot.toml` 使用 `/dev/ttyUSB0`；转接器枚举变化时只调整宿主串口路径。
 - 设备树描述八个 PSCI 处理器：Cortex-A53 MPIDR `0x0..0x3`，Cortex-A72 MPIDR `0x100..0x103`。硬件标识与连续逻辑索引分离。维护中的单处理器和八处理器启动均已验证。
-- GICv2 处理器目标位是固件或控制器接口标识，不是逻辑索引。逐处理器初始化扫描 32 个私有 `GICD_ITARGETSR` 字节，把唯一单位置位掩码记录到共享路由表，供共享外设中断亲和性、AxVM 分配物理中断和软件生成中断使用。只有 `GICD_TYPER.CPUNumber` 明确为单处理器且目标寄存器读零写忽略时，零掩码才有效；运行时处理器上限不足以证明。此时不改共享外设中断目标，软件生成中断使用自身过滤。找不到唯一目标位时，多处理器发现失败。
+- GICv2 处理器目标位是固件或控制器接口标识，不是逻辑索引。逐处理器初始化扫描 32 个私有 `GICD_ITARGETSR` 字节，把唯一单位置位掩码记录到 `CPU_TARGETS` 目标表，供共享外设中断亲和性、AxVM 分配物理中断、`line_state`/`reachable_cpus` 和软件生成中断使用。只有 `GICD_TYPER.CPUNumber` 明确为单处理器且目标寄存器读零写忽略时，零掩码才有效；运行时处理器上限不足以证明。此时不改共享外设中断目标，软件生成中断使用自身过滤。找不到唯一目标位时，多处理器发现失败。
 - AArch64 QEMU 保留 DTB GICv2 四核启动回归。`cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi` 使用 EFI ACPI GICv2 四核，验证各核定时器回调、自身软件生成中断和定向跨核回调。GICv2 单处理器读零写忽略路由由独立单元回归验证。
 - RK3576 时钟复位单元兼容为 `rockchip,rk3576-cru`，地址 `0x2720_0000`、大小 `0x50000`。早期证据应依次出现 `RK3576 CRU reg: addr=0x27200000, size=0x50000` 和 `RK3576 CRU clock/reset registered successfully`。
 - 电源管理单元父节点地址 `0x2738_0000`，子节点兼容 `rockchip,rk3576-power-controller`。探测完成输出 `Rockchip power-domain provider registered successfully`，单域启用调试输出 `Rockchip power domain 0x... enabled`。
@@ -680,9 +680,9 @@ cargo xtask starry board \
 
 在 LoongArch64 上运行 StarryOS QEMU 应用时，先确认运行器是否需要传递宿主提供的 `initramfs` 或内核命令行。只要携带其中一项，当前 Ostool 就需要通过 UEFI 交接。以 [py-tui 的 QEMU 配置](../../../../apps/starry/py-tui/qemu-loongarch64.toml)为例，`uefi = true` 选择固件启动，`to_bin = true` 让构建器准备二进制镜像。单独开启 `to_bin` 不会启用固件交接。
 
-即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`append_backtrace_map()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 加入归档。如果应用没有提供归档，构建器会为这些文件创建一份。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
+即使应用使用 NVMe 上的 Alpine 根文件系统，启动时仍可能需要 `initramfs`。[StarryOS 应用运行器](../../../../scripts/axbuild/src/starry/mod.rs)在 `run_qemu_artifact()` 中调用 [`prepare_qemu_initramfs_with_symbols()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs)，并在返回归档时写入 `qemu.boot.initramfs`；后者经 [`prepare_initramfs_with_symbols()`](../../../../scripts/axbuild/src/execution/qemu/host_initramfs.rs) 将构建生成的内核回溯符号文件 `starryos.axbt` 和可用的 `starryos.axks` 追加到输入归档。应用没有提供归档而至少一个符号文件存在时生成仅含符号的临时归档，两个符号文件都不存在时不改变 initramfs。因此，仅查看应用目录中是否有 `host-initramfs.toml` 无法判断能否直接启动。
 
-若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/efi_stub/mod.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
+若出现 `direct QEMU host initramfs/cmdline handoff is unsupported for LoongArch64`，运行器在启动内核前就已拒绝直接加载。先核对实际选中的 QEMU 配置和日志中的 `host initramfs` 路径。使用 UEFI 时，Ostool 将镜像放在 EFI 系统分区的 `EFI/BOOT/BOOTLOONGARCH64.EFI`，并将归档放在同目录下的 `initramfs.cpio`。[someboot](../../../../platforms/someboot/src/source/efi/payload.rs) 输出 `UEFI host initramfs loaded` 表示已读入归档，接下来还要检查应用是否运行成功。
 
 从仓库根目录显式选择 `py-tui` 进行验证。该命令只使用应用的 LoongArch64 QEMU 配置，实体板卡的启动方式仍由各自的板卡配置决定。
 

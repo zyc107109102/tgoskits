@@ -4,8 +4,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use irq_framework::{
     AutoEnable, CpuId, CpuMask, DeferredActivation, HwIrq, IrqAffinity, IrqDomainId, IrqError,
-    IrqExecution, IrqId, IrqOps, IrqOrigin, IrqRequest, IrqReturn, IrqScope, Registry, ShareMode,
-    ThreadedRoute,
+    IrqExecution, IrqId, IrqLineState, IrqOps, IrqOrigin, IrqPlacement, IrqRequest, IrqReturn,
+    IrqScope, Registry, ShareMode, ThreadedRoute,
 };
 
 const TEST_DOMAIN: IrqDomainId = IrqDomainId(7);
@@ -133,6 +133,17 @@ impl IrqOps for &'static MockOps {
     fn set_affinity(&self, _irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
         self.set_affinity_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
+        Ok(CpuMask::first_n(4))
+    }
+
+    fn line_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        Ok(IrqLineState {
+            affinity: IrqAffinity::Any,
+            enabled: self.line_enabled(irq, None),
+        })
     }
 
     fn set_enabled(&self, irq: IrqId, cpu: Option<CpuId>, enabled: bool) -> Result<(), IrqError> {
@@ -337,12 +348,24 @@ fn irq_framework_rejects_invalid_contexts_and_requests() {
         .unwrap_err();
     assert_eq!(err, IrqError::InvalidCpu);
 
+    let mut nonempty = CpuMask::empty();
+    nonempty.insert(CpuId(1));
+    let err = registry
+        .request(
+            irq(6),
+            IrqRequest::new(|_| IrqReturn::Handled)
+                .scope(IrqScope::PerCpu { cpus: nonempty })
+                .placement(IrqPlacement::Fixed(CpuId(1))),
+        )
+        .unwrap_err();
+    assert_eq!(err, IrqError::InvalidCpu);
+
     empty.insert(CpuId(1));
     ops.set_online(1, false);
     let err = registry
         .request(
             irq(6),
-            IrqRequest::new(|_| IrqReturn::Handled).affinity(IrqAffinity::Fixed(CpuId(1))),
+            IrqRequest::new(|_| IrqReturn::Handled).placement(IrqPlacement::Fixed(CpuId(1))),
         )
         .unwrap_err();
     assert_eq!(err, IrqError::CpuOffline);
@@ -422,6 +445,18 @@ fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
     assert_eq!(ACTIVE_CALLS.load(Ordering::SeqCst), 0);
     assert_eq!(MESSAGE_CALLS.load(Ordering::SeqCst), 0);
 
+    // Grow both descriptor storage vectors in reverse IRQ order while the
+    // active/message dispatches are still queued. Their ready-queue indices
+    // must remain valid across the reallocation and sorted insertion.
+    let mut extra_handles = Vec::new();
+    for line in [10u32, 9, 8, 7, 6] {
+        extra_handles.push(
+            registry
+                .request(irq(line), IrqRequest::new(|_| IrqReturn::Unhandled))
+                .unwrap(),
+        );
+    }
+
     ops.set_in_irq(false);
     assert!(registry.take_threaded(CpuId(0)).is_none());
     ops.set_current_cpu(cpu.0);
@@ -449,6 +484,9 @@ fn threaded_dispatch_preserves_controller_ownership_and_message_count() {
         assert_eq!(MESSAGE_CALLS.load(Ordering::SeqCst), expected);
     }
     assert!(registry.take_threaded(cpu).is_none());
+    for extra in extra_handles {
+        registry.free(extra).unwrap();
+    }
     registry.free(active).unwrap();
     registry.free(message).unwrap();
     registry.free(hard).unwrap();

@@ -5,6 +5,7 @@ use core::{
 };
 
 use ax_sync::RawSpinLock;
+use irq_framework::{CpuMask, IrqLineState};
 use kernutil::StaticCell;
 use rdif_intc::{Interface, Trigger};
 use rdrive::{
@@ -209,6 +210,18 @@ impl Interface for RiscvAplic {
             .state
             .lock_irqsave()
             .set_affinity(&controller.routes, source, affinity)
+    }
+
+    fn line_state(&self, hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        let controller = self.0;
+        let source = controller.routes.checked_source(hwirq)?;
+        Ok(controller.state.lock_irqsave().line_state(source))
+    }
+
+    fn reachable_cpus(&self, hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+        let controller = self.0;
+        controller.routes.checked_source(hwirq)?;
+        controller.routes.reachable_cpus()
     }
 
     fn translate_fdt(

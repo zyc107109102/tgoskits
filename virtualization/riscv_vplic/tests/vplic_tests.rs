@@ -227,3 +227,93 @@ fn test_virtual_plic_instances_and_guest_addresses_are_independent() {
     assert!(first.is_pending(11).unwrap());
     assert!(!second.is_pending(11).unwrap());
 }
+
+#[test]
+fn reset_source_clears_only_target_input_state_and_refreshes_deliverable_irqs() {
+    let addr = GuestPhysAddr::from(HOST_PLIC_BASE);
+    let vplic = VPlicGlobal::new(addr, Some(HOST_PLIC_SIZE), 2).unwrap();
+    let target = 7;
+    let other = 8;
+    let priority_addr = |irq: usize| addr + PLIC_PRIORITY_OFFSET + irq * 4;
+    let enable_addr =
+        |context_id: usize| addr + PLIC_ENABLE_OFFSET + context_id * PLIC_ENABLE_STRIDE;
+    let claim_addr = |context_id: usize| {
+        addr + PLIC_CONTEXT_CTRL_OFFSET
+            + context_id * PLIC_CONTEXT_STRIDE
+            + PLIC_CONTEXT_CLAIM_COMPLETE_OFFSET
+    };
+
+    for irq in [target, other] {
+        vplic
+            .write_register(priority_addr(irq), AccessWidth::Dword, 1)
+            .unwrap();
+    }
+    vplic
+        .write_register(enable_addr(0), AccessWidth::Dword, 1 << target)
+        .unwrap();
+    vplic
+        .write_register(enable_addr(1), AccessWidth::Dword, 1 << other)
+        .unwrap();
+
+    // Phase 1: resetting a pending-only target removes its deliverable output
+    // while leaving the unrelated source and its output untouched.
+    vplic.set_pending(target).unwrap();
+    vplic.set_irq_line_level(other, true).unwrap();
+    assert!(vplic.context_has_deliverable_irq(0).unwrap());
+    assert!(vplic.context_has_deliverable_irq(1).unwrap());
+
+    vplic.reset_source(target).unwrap();
+    assert!(!vplic.is_pending(target).unwrap());
+    assert!(!vplic.context_has_deliverable_irq(0).unwrap());
+    assert!(vplic.is_pending(other).unwrap());
+    assert!(vplic.context_has_deliverable_irq(1).unwrap());
+
+    // Phase 2: target now holds pending, active, and asserted-line state
+    // simultaneously; the unrelated source holds the same combination.
+    assert!(vplic.set_irq_line_level(target, true).unwrap());
+    assert_eq!(
+        vplic
+            .read_register(claim_addr(0), AccessWidth::Dword)
+            .unwrap(),
+        target
+    );
+    vplic.set_pending(target).unwrap();
+    assert_eq!(
+        vplic
+            .read_register(claim_addr(1), AccessWidth::Dword)
+            .unwrap(),
+        other
+    );
+    vplic.set_pending(other).unwrap();
+
+    vplic.reset_source(target).unwrap();
+    assert!(!vplic.is_pending(target).unwrap());
+    assert_eq!(
+        vplic
+            .write_register_with_completion(claim_addr(0), AccessWidth::Dword, target)
+            .unwrap(),
+        None
+    );
+
+    // The old asserted line must not re-pend a fresh claim after the reset.
+    vplic.set_pending(target).unwrap();
+    assert_eq!(
+        vplic
+            .read_register(claim_addr(0), AccessWidth::Dword)
+            .unwrap(),
+        target
+    );
+    vplic
+        .write_register(claim_addr(0), AccessWidth::Dword, target)
+        .unwrap();
+    assert!(!vplic.is_pending(target).unwrap());
+
+    // The unrelated source keeps pending, active, and asserted-line state.
+    assert!(vplic.is_pending(other).unwrap());
+    let completion = vplic
+        .write_register_with_completion(claim_addr(1), AccessWidth::Dword, other)
+        .unwrap();
+    assert_eq!(completion.map(|event| event.source()), Some(other));
+    assert!(vplic.is_pending(other).unwrap());
+    assert!(vplic.context_has_deliverable_irq(1).unwrap());
+}

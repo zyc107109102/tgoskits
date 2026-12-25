@@ -246,6 +246,10 @@ pub trait TableMeta: Sync + Send + Clone + Copy + 'static {
 
 boot provider 的 deallocation no-op 意味着递归 Drop 不会把页面返回运行时 Buddy；这是 early arena 整体保留语义。Stage-2 runtime provider 则必须真正对称释放页表 frame。
 
+### 6.3 启动映射继承（axmm）
+
+`os/arceos/modules/axmm/src/lib.rs::new_kernel_aspace()` 先按运行时物理清单重建内存映射，再由 `boot_inherit_policy()` 与 `inherit_boot_mappings()` 只继承内核映像窗口的启动叶子：允许范围来自 `VirtualAddressSpaceLayout::boot_image()`，`NO_MAP` 物理区间按页向外取整后与映像启动叶子的物理范围比较，相交时直接失败，不尝试继承或覆盖禁区。按目标根项切分映像窗口，只有整个根项都允许继承且目标根项为空时才调用 `clone_missing_root_entries_from()`；其余区段调用 `copy_missing_leaves_from()`，已有目标叶子和权限保持不变。最终 `validate_critical_mappings()` 核对映像虚拟区间的源、目标物理地址一致。两处通用复制 API 都允许部分写入：已经可见的修改由 `PageTable` 拥有，失败返回前仍对已发布前缀完成 `TableMeta::flush()`，未挂接的新子表递归释放。新表在失败时整体丢弃，活动启动表不被修改。
+
 ## 7. 消费与审计入口
 
 公共核心只提供机械算法，实际安全性还取决于所属上下文的页表项、provider、地址空间外层同步和架构寄存器初始化。修改公共 API 时必须逐条检查直接消费者。
@@ -257,6 +261,7 @@ boot provider 的 deallocation no-op 意味着递归 Drop 不会把页面返回�
 | 执行路径 | 所有者 | Provider/adapter |
 | --- | --- | --- |
 | ArceOS / StarryOS Host | `ax-hal::paging::PageTable`（`ArchPagingMeta` 来自 `axcpu`） | `PagingAllocator` → `ax-alloc` |
+| ArceOS 内核启动接管 | `os/arceos/modules/axmm/src/lib.rs` | Host runtime provider + 启动表只读引用 |
 | StarryOS fork/copy | `page-table-generic` 的 `copy-from` feature | Host runtime page provider |
 | 动态平台启动 | `someboot` | `Ram` early bump provider |
 | Axvisor Guest | `axvm` | `PagingHandler` / nested ops adapter |
@@ -273,7 +278,8 @@ ArceOS/Starry production tree 不应直接依赖 `axvm` 的第二阶段实现；
 | `memory/page-table-generic/src/lib.rs`、`src/def.rs`、`src/frame.rs` | `FrameAllocator`、`PagingError`、frame/root 所有权 |
 | `components/axcpu/src/paging.rs` | `MappingFlags`、`ArchPagingMeta`、flush 接线 |
 | `components/axcpu/src/{aarch64,riscv,x86_64,loongarch64}/paging.rs` | 主机架构位布局和 `MappingFlags` round-trip |
-| `memory/page-table-generic/src/map.rs`、`src/table.rs`、`src/walk.rs` | 递归 map/unmap/protect、区域映射与页尺寸选择、批量 flush 阈值、copy-from |
+| `memory/page-table-generic/src/map.rs`、`src/table.rs`、`src/walk.rs` | 递归 map/unmap/protect、区域映射与页尺寸选择、批量 flush 阈值、copy-from 部分写入与失败刷新 |
+| `os/arceos/modules/axmm/src/lib.rs` | 内核启动映射重建、允许继承区间计算、关键页校验和共享根项准备 |
 | `os/arceos/modules/axhal/src/paging.rs` | runtime provider（`PagingAllocator`）与主机 Stage-1 `PageTable` 类型 |
 | `os/arceos/modules/axhal/src/cache.rs` | 多核 TLB shootdown 与 `CpuOffline` 处理 |
 | `virtualization/axvm/src/arch/*/` | 第二阶段 geometry、entry 和失效实现 |

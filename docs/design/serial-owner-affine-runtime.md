@@ -36,14 +36,21 @@ head `5c9b2249a330afc8b939046871558ebf445bdb0b` 中的 control/IRQ/emergency end
 固定 IRQ report 和非阻塞寄存器 gate 可作为形状参考，但其 ax-task 重构、MPSC 和优先级
 调度不在本设计范围内，不能整段移植。
 
+本机 Linux `v6.18.67` 的 `drivers/irqchip/irq-sifive-plic.c` 与通用 IRQ affinity
+代码给出了本节的平台参照：`plic_set_affinity()` 把全局线路收敛到单个 context，
+`plic_irq_eoi()` 在原 context 完成，managed IRQ 与 housekeeping 约束相交。本项目据此把
+串口 IRQ 的请求策略表达为 `IrqPlacement::Prefer(owner_cpu)`，把实际硬件目标保留为
+单一 `Fixed` CPU，而不是在串口注册前直接写平台亲和性。
+
 外部语义对照 Linux v7.1 commit
 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6` 的 serial core、8250、PL011 与 tty
 line discipline：普通 RX 中断负责有界排空硬件 FIFO 并把输入交给后续上下文；只有
 throttle、软件缓冲压力、overrun 或设备错误才 mask 对应 RX source。IRQ 与后续线程同核
-不是 Linux 的通用正确性要求，但 TGOSKits 当前 raw UART 契约依赖本地 IRQ exclusion，
-所以本设计把同核固定作为实现不变量，而不是缓存同步手段。只有硬件 batch 未排空、
-软件 ring 无法接收、overrun 或固定预算耗尽时，TGOSKits 才把 RX source 暂时交给 owner
-worker 重挂载；已经排空的 IRQ 保持 source 开启。
+不是 Linux 的通用正确性要求，也不是当前实现的硬前提：worker 固定在 `owner_cpu`，IRQ
+由框架解析到控制器可达的单一合法 CPU；跨 CPU 投递通过既有寄存器 gate、有界 SPSC、
+mailbox、latch 和 doorbell 传递，寄存器访问依赖 gate 与本地 IRQ exclusion，而不是假定
+IRQ 与 worker 同核。只有硬件 batch 未排空、软件 ring 无法接收、overrun 或固定预算耗尽时，
+TGOSKits 才把 RX source 暂时交给 owner worker 重挂载；已经排空的 IRQ 保持 source 开启。
 
 对比过的方案：
 
@@ -69,9 +76,15 @@ worker 重挂载；已经排空的 IRQ 保持 source 开启。
 
 ```text
 control endpoint    owner_cpu 上的唯一维护线程
-IRQ endpoint        固定到 owner_cpu 的注册回调
+IRQ endpoint        声明 Prefer(owner_cpu)、实际解析为单一合法目标的注册回调
 emergency endpoint  panic/FIQ 的同步输出路径
 ```
+
+IRQ endpoint 不在注册前调用写接口探测目标。`serial_irq_request()` 只声明
+`hard_handler`、`Shared`、`AutoEnable::No` 和
+`IrqPlacement::Prefer(owner_cpu)`，由 `Registry` 结合平台 `reachable_cpus()`、
+在线 CPU、housekeeping 允许集合及共享线路已有目标解析唯一的实际 `Fixed` CPU；
+worker 仍固定在 `owner_cpu`。
 
 三者引用同一个 `UartRegisterGate`。worker 在保存并关闭本地 IRQ 后进入 gate；IRQ、FIQ 和
 panic 首次接管都不能偷取正在执行的普通事务。普通 guard 退出后恢复空闲；panic 使用有界
@@ -174,7 +187,9 @@ consumer 释放空间后沿现有 notify 路径唤醒 worker。重新开启 sour
 
 该协议同时关闭清中断、enable 与新字符/新 TX 空间之间的丢事件窗口。任何 mitigation 只操作 UART
 自己的 IER/IMSC，禁止调用 `disable_irq()` 屏蔽 shared controller line；controller handle
-只用于 runtime startup/shutdown 和注册失败回滚。
+只用于 runtime startup/shutdown 和注册失败回滚。共享线路的实际目标由 `Registry` 维护，
+普通观察者以 `IrqPlacement::Default` 注册时只观察，不得重新编程目标；首次建立线路、
+具备注册句柄的受控迁移或 action 启停导致线路 desired 变化时，才改变目标或硬件使能。
 
 RX 或 TX 的单次预算耗尽时，worker 保留已有 pending/rearm/notify 状态，并在释放 UART
 register gate 和相关锁后通过 runtime task facade 主动让出一次调度机会，再继续处理本轮另一
@@ -184,7 +199,9 @@ register gate 和相关锁后通过 runtime task facade 主动让出一次调度
 
 ## SMP 与内存顺序
 
-worker 一直固定到 `owner_cpu`，串口 IRQ 优先使用同一个 CPU。RISC-V 的 PLIC 不一定有该 CPU 的 context；如果在注册前检查固定目标时返回 `InvalidCpu`，才使用该控制器的默认目标集合。`try_enter_irq_registers()` 不让硬中断等待寄存器 gate，遇到占用就发布重试并唤醒 worker。不持有 IRQ 端点的其他 CPU 仍通过有界 TX ingress、控制队列和 RX subscription 使用串口。
+worker 一直固定到 `owner_cpu`，串口 IRQ 注册只声明 `Prefer(owner_cpu)`。注册路径不再调用平台 `set_affinity` 预写目标，也没有 RISC-V 专用的 `serial_irq_affinity` 回退；框架从控制器 `reachable_cpus()`、在线 CPU、housekeeping 允许集合和不可用目标中解析一个合法单目标。首选 CPU 不可达时回退到同控制器的其他合法单目标；首选 CPU 尚不可用且符合延迟条件时保留候选，待目标上线后按实际目标启用。共享线路已有固定目标时，新增 `Default` 观察者不改变该目标。
+
+在 RISC-V 上，PLIC 0/1 的可达集合由各自冻结的 S-mode context 决定；FML13V03 的 UART 位于 PLIC0/source 100，PLIC0 的冻结 context 对应 hart0–3，逻辑 CPU 编号由启动映射决定，不能把 hart 编号直接当作逻辑 CPU 编号。boot CPU 位于另一组时，实际 IRQ 目标可以不同于 worker 的 `owner_cpu`。`try_enter_irq_registers()` 不让硬中断等待寄存器 gate，遇到占用就发布重试并唤醒 worker；跨 CPU 投递继续通过寄存器 gate、有界 SPSC、日志 mailbox、latch 和合并 doorbell 完成，不新增轮询或第二 worker。不持有 IRQ 端点的其他 CPU 仍通过有界 TX ingress、控制队列和 RX subscription 使用串口。
 
 这些 CPU 间队列运行在 x86_64、AArch64、RISC-V 和 LoongArch 的 coherent SMP 内存上；
 发布 head/state 使用 Release，观察 tail/state 使用 Acquire，合并门铃使用 AcqRel。不需要
@@ -363,6 +380,16 @@ Starry grouped 回归新增 `test-tty-termios-transaction`，并保留
 `tty-console-input-burst` 的原有断言。合入门槛是在 x86_64、riscv64、aarch64、
 loongarch64 上串行运行 SMP=4 QEMU 用例；当前是否满足以对应 PR head 的终态 CI 为准，
 设计文档不把历史运行结果当成新 head 的验证证据。
+
+串口相关的宿主输入回归使用配置化 `serial_input_steps` 脚本：`qemu-riscv64.toml`
+按完整行匹配 `PLIC0_SERIAL_RX_READY`、`PLIC0_SERIAL_RX_READY_2`、
+`PLIC0_SERIAL_RX_READY_3`，以 `raw = true` 分别发送 `Z`、`Y`、`X`，不附加换行。
+`plic0-uart-rx` 首轮不手工设置目标，第二轮通过共享观察者句柄迁移到同域另一 CPU，
+第三轮请求另一域不可达 CPU 并验证原目标继续接收；`virtio-plic-routing` 覆盖另一
+个 PLIC 域的可达集合和连续中断，`effective_affinity()` 仅在返回 `Fixed` 时检查目标
+属于该域，实际投递 CPU 掩码始终独立检查，请求缓冲使用 `queue.dma()` 返回的队列 DMA
+设备身份。这些是 QEMU 契约，不能替代实体板的连续串口收发验收；FML13V03 的历史
+八核实板日志与当前工作树的复验范围分别记录在板端 README，历史成功不自动扩大结论。
 
 以下两段保留 #2108 时的测试名与故障证据；当前入口已迁到 `apps/suite/axvisor/qemu/aarch64/console` 的 `interleave`、`atomic-output` 应用成员，现有步骤与覆盖边界以该目录 README 为准，不能用历史描述扩展当前验收结论。
 

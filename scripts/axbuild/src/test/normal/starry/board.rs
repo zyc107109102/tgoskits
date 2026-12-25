@@ -255,6 +255,7 @@ impl Starry {
                     .load_board_config(&prepared.cargo, Some(board_test_config.as_path()))
                     .await?;
                 let case_dir = config_path.parent().context("board config has no parent")?;
+                let busybox = qemu_test::load_board_busybox_input(case_dir)?;
                 let assets = prepare_board_session_assets(BoardSessionAssetRequest {
                     workspace_root: self.app.workspace_root(),
                     target_dir: self.app.target_dir(),
@@ -272,6 +273,7 @@ impl Starry {
                     config,
                     config_path,
                     assets,
+                    busybox,
                 })
             }
             .await;
@@ -306,6 +308,14 @@ impl Starry {
             let result = async {
                 let first = batch.members.first().context("empty board batch")?;
                 let mut config = super::board_batch::combined_config(&batch)?;
+                let _board_initramfs = qemu_test::prepare_board_initramfs(
+                    self.app.workspace_root(),
+                    self.app.target_dir(),
+                    &first.group.arch,
+                    &prepared.elf_path.with_extension("axbt"),
+                    first.busybox.as_ref(),
+                    &mut config.boot,
+                )?;
                 let _boot_entropy =
                     crate::starry::boot_entropy::prepare_for_secure_wifi(&mut config)?;
                 let options = RunBoardOptions {

@@ -980,7 +980,9 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     /// page table. Existing destination root entries are left unchanged.
     ///
     /// If allocation fails, entries copied before the failure remain installed
-    /// and are reclaimed normally when this page table is dropped.
+    /// and are reclaimed normally when this page table is dropped. The call
+    /// still completes the metadata-wide invalidation for that published prefix
+    /// before returning the failure.
     ///
     /// # Errors
     ///
@@ -998,16 +1000,24 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
 
         let root_level = Frame::<T, A>::PT_LEVEL;
         let mut changed = false;
+        let mut result = Ok(());
         for index in entries {
-            changed |= self
+            match self
                 .inner
                 .root
-                .clone_entry_from(&other.root, index, root_level)?;
+                .clone_entry_from(&other.root, index, root_level)
+            {
+                Ok(entry_changed) => changed |= entry_changed,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
         }
         if changed {
             T::flush(None);
         }
-        Ok(())
+        result
     }
 
     /// Copies missing base pages overlapping the requested byte range.
@@ -1021,7 +1031,10 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
     ///
     /// Leaf mappings keep referring to the same physical memory. Existing
     /// destination leaves are never replaced, so the rebuilt mapping keeps its
-    /// flags and physical frame.
+    /// flags and physical frame. Partial writes made before an allocation or
+    /// hierarchy failure remain installed and are owned by this page table; the
+    /// call still completes the metadata-wide invalidation for those visible
+    /// changes before returning the failure.
     pub fn copy_missing_leaves_from(
         &mut self,
         other: &PageTableRef<T, A>,
@@ -1037,22 +1050,27 @@ impl<T: TableMeta, A: FrameAllocator> PageTable<T, A> {
         let mut offset = start_vaddr.as_usize() % stride;
         let mut remaining = size;
         let mut changed = false;
+        let mut result = Ok(());
         for index in entries {
             let len = remaining.min(stride - offset);
-            changed |= self.inner.root.copy_missing_leaves_from(
+            if let Err(error) = self.inner.root.copy_missing_leaves_from(
                 &other.root,
                 other.root.as_slice()[index],
                 index,
                 root_level,
                 offset..offset + len,
-            )?;
+                &mut changed,
+            ) {
+                result = Err(error);
+                break;
+            }
             remaining -= len;
             offset = 0;
         }
         if changed {
             T::flush(None);
         }
-        Ok(())
+        result
     }
 
     /// Shares root page-table entries from another page table.

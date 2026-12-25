@@ -1,17 +1,17 @@
-# Boot StarryOS on DeepComputing FML13V03 (EIC7702) from an initramfs memory root.
+# Boot StarryOS on DeepComputing FML13V03 (EIC7702) from a temporary BusyBox memory root.
 #
 # The board's NVMe (`eswin,win2030-pcie`) and eMMC (`eswin,emmc-sdhci-5.1`)
 # controllers have no StarryOS driver yet, so this test does not use a disk
-# root. Generate the initramfs first:
-#
-#   test-suit/starryos/board/fml13v03/boot/make-boot-assets.sh
+# root. `host-initramfs.toml` describes the shared BusyBox base generated per
+# boot from the managed riscv64 Alpine rootfs; the complete board DTB is
+# referenced directly from the repository. Manual USB export uses
+# `make-boot-assets.sh`.
 #
 # The init script prints STARRY_FML13V03_BOOT_OK and then starts an interactive
 # shell, so later board cases can reuse the same boot. The build config enables
 # 8 logical CPUs; the 8-HART path is prepared but not hardware-verified.
 board_type = "FML13V03"
-dtb_file = "target/axbuild/fml13v03-starry/fml13v03.dtb"
-initramfs = "target/axbuild/fml13v03-starry/initramfs.cpio.gz"
+dtb_file = "${workspace}/os/StarryOS/configs/board/fml13v03.dtb"
 kernel_load_addr = "0x84000000"
 cmdline = "console=ttyS0,115200 earlycon=sbi rdinit=/init"
 fail_regex = [

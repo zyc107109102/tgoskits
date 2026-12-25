@@ -308,3 +308,176 @@ fn failure_only_command_observes_errors_until_its_completion_prompt() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn configured_input_steps_match_complete_lines_preserve_remainder_and_raw_newlines() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("serial.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"boot\nREADY\r\nREADY_2\nREADY_3\n")
+            .unwrap();
+        let mut received = [0u8; 15];
+        stream.read_exact(&mut received).unwrap();
+        assert_eq!(
+            &received, b"alphabeta\ngamma",
+            "raw=false appends one newline and raw=true writes exact bytes"
+        );
+    });
+    let (monitor, mut checks) = Monitor::start(
+        &socket,
+        &[],
+        Arc::new(AtomicBool::new(false)),
+        Duration::from_secs(5),
+        None,
+        io::sink(),
+    )
+    .unwrap();
+    let steps = [
+        ("READY", "alpha", true),
+        ("READY_2", "beta", false),
+        ("READY_3", "gamma", true),
+    ]
+    .into_iter()
+    .map(|(ready_regex, send, raw)| SerialInputStep {
+        ready_regex: ready_regex.into(),
+        send: send.into(),
+        raw,
+        timeout: None,
+    })
+    .collect::<Vec<_>>();
+    checks
+        .run_input_steps(&steps, Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    monitor.finish().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn full_line_ready_pattern_rejects_longer_marker_prefix() {
+    let step = SerialInputStep {
+        ready_regex: "READY".into(),
+        send: "payload".into(),
+        raw: true,
+        timeout: None,
+    };
+    let ready = step.full_line_regex().unwrap();
+    assert_eq!(match_ready_line("READY_2\n", &ready), None);
+    assert_eq!(match_ready_line("xREADY\n", &ready), None);
+    assert_eq!(match_ready_line("READY\n", &ready), Some("READY\n".len()));
+}
+
+#[test]
+fn configured_input_steps_cancellation_waits_and_releases_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("serial.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accepted_tx.send(()).unwrap();
+        let mut reader = io::BufReader::new(stream);
+        let mut buffer = [0u8; 64];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) => panic!("serial peer read failed: {error}"),
+            }
+        }
+        closed_tx.send(()).unwrap();
+    });
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let (monitor, mut checks) = Monitor::start(
+        &socket,
+        &[],
+        cancelled.clone(),
+        Duration::from_secs(5),
+        None,
+        io::sink(),
+    )
+    .unwrap();
+    let steps = vec![SerialInputStep {
+        ready_regex: "NEVER".into(),
+        send: "payload".into(),
+        raw: true,
+        timeout: None,
+    }];
+    let worker = thread::spawn(move || {
+        let start = checks.connected_at().unwrap();
+        started_tx.send(()).unwrap();
+        checks.run_input_steps(&steps, start + Duration::from_secs(5))
+    });
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    cancelled.store(true, Ordering::Release);
+    let error = worker.join().unwrap().unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("cancel") || message.contains("closed"),
+        "{message}"
+    );
+    monitor.finish().unwrap();
+    closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn ready_line_matcher_requires_terminator_and_preserves_same_chunk_remainder() {
+    let step = SerialInputStep {
+        ready_regex: ".*READY\\s*".into(),
+        send: "payload".into(),
+        raw: true,
+        timeout: None,
+    };
+    let regex = step.full_line_regex().unwrap();
+    assert_eq!(match_ready_line("boot\nREADY_2\n", &regex), None);
+    assert_eq!(match_ready_line("boot\nREADY\r", &regex), None);
+    assert_eq!(
+        match_ready_line("boot\nprefix READY \r\nREADY_2\n", &regex),
+        Some("boot\nprefix READY \r\n".len())
+    );
+}
+
+#[test]
+fn configured_input_steps_report_console_close_before_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("serial.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accepted_tx.send(()).unwrap();
+        drop(stream);
+    });
+    let (monitor, mut checks) = Monitor::start(
+        &socket,
+        &[],
+        Arc::new(AtomicBool::new(false)),
+        Duration::from_secs(5),
+        None,
+        io::sink(),
+    )
+    .unwrap();
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let steps = vec![SerialInputStep {
+        ready_regex: "READY".into(),
+        send: "payload".into(),
+        raw: true,
+        timeout: None,
+    }];
+    let error = checks
+        .run_input_steps(&steps, Instant::now() + Duration::from_secs(5))
+        .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("closed"), "{message}");
+    monitor.finish().unwrap();
+    server.join().unwrap();
+}

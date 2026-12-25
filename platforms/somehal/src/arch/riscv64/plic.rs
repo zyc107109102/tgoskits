@@ -1,12 +1,12 @@
 use alloc::{format, sync::Arc, vec, vec::Vec};
-use core::{
-    num::NonZeroU32,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ax_lazyinit::OnceLock;
-use ax_riscv_plic::{Plic, PlicError, PlicIrqHandler};
+use ax_riscv_plic::{
+    IrqSave, Plic, PlicClaim as DriverPlicClaim, PlicContextId, PlicError, PlicRegisters, SourceId,
+};
 use ax_sync::RawSpinLock;
+use irq_framework::{CpuMask, IrqLineState};
 use rdif_intc::Interface;
 use rdrive::{
     DriverGeneric, Phandle, module_driver,
@@ -14,25 +14,54 @@ use rdrive::{
     register::{FdtInfo, ProbeFdt},
 };
 
-use super::{
-    irq::{ExternalIrqBackend, external_backend, install_backend},
-    plic_control::{PlicControl, PlicGates, PlicRegisters},
-};
+use super::irq::{ExternalIrqBackend, external_backend, install_backend};
 use crate::{
     common::ioremap_owned,
     cpu::current_cpu_idx,
     irq::{
-        CpuBootRole, HwIrq, IrqAffinity, IrqDomainId, IrqDomainKind, IrqError, IrqId,
+        CpuBootRole, CpuId, HwIrq, IrqAffinity, IrqDomainId, IrqDomainKind, IrqError, IrqId,
         endpoint::{CpuEndpoints, CpuEndpointsBuilder},
     },
     irq_routing::{
-        PLIC_SOURCE_ID_MAX, PlicContextId, PlicContextPlan, PlicSourceCount, PlicTopologyError,
+        PLIC_SOURCE_ID_MAX, PlicContextPlan, PlicSourceCount, PlicTopologyError,
         parse_interrupt_pairs, plan_plic_contexts, riscv_plic_hwirq_from_source,
         riscv_source_from_plic_hwirq,
     },
 };
 
 const DEFAULT_PLIC_SIZE: usize = ax_riscv_plic::REGISTERS_SIZE;
+
+/// Saves and masks local supervisor interrupts around short PLIC transactions.
+pub(crate) struct SupervisorIrqSave;
+
+impl IrqSave for SupervisorIrqSave {
+    type State = bool;
+
+    fn save_disable() -> bool {
+        // SAFETY: only this hart's supervisor interrupt-enable bit changes for
+        // the duration of a scoped PLIC transaction and is restored on drop.
+        let was_enabled = riscv::register::sstatus::read().sie();
+        if was_enabled {
+            unsafe {
+                riscv::register::sstatus::clear_sie();
+            }
+        }
+        was_enabled
+    }
+
+    fn restore(was_enabled: bool) {
+        if was_enabled {
+            // SAFETY: restores the supervisor interrupt-enable bit saved on
+            // the same hart by the matching `save_disable`.
+            unsafe {
+                riscv::register::sstatus::set_sie();
+            }
+        }
+    }
+}
+
+type RiscvPlicPort = Plic<PlicRegisters, SupervisorIrqSave>;
+type RiscvPlicClaim<'a> = DriverPlicClaim<'a, PlicRegisters, SupervisorIrqSave>;
 
 /// Frozen logical-CPU to PLIC endpoint mapping.
 ///
@@ -71,74 +100,14 @@ module_driver!(
 
 /// A stable, immutable register capability for one PLIC instance.
 ///
-/// The instance, frozen CPU endpoints and completion tokens share this port.
-/// It owns the MMIO mapping lease so the mapping cannot be released while a
-/// claim still needs to complete. Control transactions and completion run
-/// through one gate set, so a routing change and a completion of the same
-/// source are never interleaved.
+/// The instance, frozen CPU endpoints and completion tokens share this
+/// controlled port. It owns the MMIO mapping lease so the mapping cannot be
+/// released while a claim still needs to complete. Control transactions and
+/// completion share one gate set, so a routing change and a completion of the
+/// same source are never interleaved.
 struct PlicRegisterPort {
-    handler: PlicIrqHandler,
-    sources: usize,
-    gates: PlicGates,
+    plic: RiscvPlicPort,
     _mapping: mmio_api::Mmio,
-}
-
-impl PlicRegisterPort {
-    /// Completes one real claim through the shared register port.
-    fn complete_claim(&self, context: PlicContextId, source: NonZeroU32) -> bool {
-        let Ok(gate) = self.gates.lock_source(self, source) else {
-            warn!(
-                "refuse to complete out-of-range PLIC source {} in context {}",
-                source.get(),
-                context.ordinal()
-            );
-            return false;
-        };
-        gate.complete(context.ordinal());
-        true
-    }
-}
-
-impl PlicRegisters for PlicRegisterPort {
-    fn source_count(&self) -> usize {
-        self.sources
-    }
-
-    fn set_priority(&self, source: NonZeroU32, value: u32) {
-        self.handler
-            .set_priority(source, value)
-            .expect("validated PLIC priority write");
-    }
-
-    fn priority(&self, source: NonZeroU32) -> u32 {
-        self.handler
-            .get_priority(source)
-            .expect("validated PLIC priority read")
-    }
-
-    fn enable(&self, source: NonZeroU32, context: usize) {
-        self.handler
-            .enable(source, context)
-            .expect("validated PLIC enable write");
-    }
-
-    fn disable(&self, source: NonZeroU32, context: usize) {
-        self.handler
-            .disable(source, context)
-            .expect("validated PLIC disable write");
-    }
-
-    fn is_enabled(&self, source: NonZeroU32, context: usize) -> bool {
-        self.handler
-            .is_enabled(source, context)
-            .expect("validated PLIC enable read")
-    }
-
-    fn complete(&self, source: NonZeroU32, context: usize) {
-        self.handler
-            .complete(context, source)
-            .expect("validated PLIC completion write");
-    }
 }
 
 /// One probed PLIC instance: controller identity, stable register port and the
@@ -157,52 +126,26 @@ struct PlicEndpoint {
 }
 
 impl PlicEndpoint {
-    fn claim(&self) -> Option<PlicClaim> {
-        let source = match self.register_port.handler.claim(self.context.ordinal()) {
-            Ok(source) => source?,
+    fn claim(&'static self) -> Option<PlicClaim> {
+        let port: &'static RiscvPlicPort = &self.register_port.plic;
+        match port.claim(self.context) {
+            Ok(Some(claim)) => Some(PlicClaim {
+                domain: self.domain,
+                claim,
+            }),
+            Ok(None) => None,
             Err(error) => {
                 warn!(
                     "failed to claim PLIC context {}: {error:?}",
                     self.context.ordinal()
                 );
-                return None;
+                None
             }
-        };
-        if source.get() as usize > self.register_port.sources {
-            warn!(
-                "PLIC context {} claimed source {} outside riscv,ndev {}",
-                self.context.ordinal(),
-                source.get(),
-                self.register_port.sources
-            );
-            // Complete the unexpected claim in its original context so the
-            // gateway cannot remain claimed after the line is rejected.
-            if let Err(error) = self
-                .register_port
-                .handler
-                .complete(self.context.ordinal(), source)
-            {
-                warn!(
-                    "failed to complete rejected PLIC source {} in context {}: {error:?}",
-                    source.get(),
-                    self.context.ordinal()
-                );
-            }
-            return None;
         }
-        Some(PlicClaim {
-            domain: self.domain,
-            register_port: Arc::clone(&self.register_port),
-            context: self.context,
-            source,
-            completed: false,
-        })
     }
 
     fn init_context(&self) -> Result<(), PlicError> {
-        self.register_port
-            .handler
-            .init_by_context(self.context.ordinal())
+        self.register_port.plic.init_context(self.context)
     }
 }
 
@@ -213,44 +156,34 @@ impl PlicEndpoint {
 /// current CPU or the domain registry.
 pub(crate) struct PlicClaim {
     domain: IrqDomainId,
-    register_port: Arc<PlicRegisterPort>,
-    context: PlicContextId,
-    source: NonZeroU32,
-    completed: bool,
+    claim: RiscvPlicClaim<'static>,
 }
 
 impl PlicClaim {
     /// Returns the complete host identity of the claimed transaction.
     pub(crate) fn id(&self) -> IrqId {
-        IrqId::new(self.domain, HwIrq(self.source.get()))
+        IrqId::new(self.domain, HwIrq(self.claim.source().get()))
     }
 
     /// Attempts the hardware completion without losing the claim owner.
     ///
-    /// On failure the claim is returned so a platform slot can keep it for a
-    /// retry instead of publishing an empty completion state. Dropping the
-    /// returned claim performs one best-effort completion through `Drop`.
-    pub(crate) fn try_complete(mut self) -> Result<(), Self> {
-        if self.register_port.complete_claim(self.context, self.source) {
-            self.completed = true;
-            Ok(())
-        } else {
-            Err(self)
-        }
-    }
-}
-
-impl Drop for PlicClaim {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.register_port.complete_claim(self.context, self.source);
+    /// On failure the original claim is returned so a platform slot can keep
+    /// it for a retry instead of publishing an empty completion state.
+    /// Dropping the returned claim performs one best-effort completion through
+    /// the originating port.
+    pub(crate) fn try_complete(self) -> Result<(), Self> {
+        let Self { domain, claim } = self;
+        match claim.try_complete() {
+            Ok(()) => Ok(()),
+            Err(claim) => Err(Self { domain, claim }),
         }
     }
 }
 
 pub(super) fn claim_external_irq() -> Option<PlicClaim> {
     let cpu_idx = current_cpu_idx()?;
-    let endpoint = CPU_ENDPOINTS.get()?.get(cpu_idx)?;
+    let endpoints = CPU_ENDPOINTS.get()?;
+    let endpoint: &'static PlicEndpoint = endpoints.get(cpu_idx)?;
     endpoint.claim()
 }
 
@@ -386,8 +319,12 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         })?,
         None => PLIC_SOURCE_ID_MAX as u32,
     };
-    let source_count = PlicSourceCount::new(ndev)
-        .map_err(|error| OnProbeError::other(format!("[{}] {error}", info.node.name())))?;
+    let source_count = PlicSourceCount::new(ndev).map_err(|_| {
+        OnProbeError::other(format!(
+            "[{}] invalid riscv,ndev value {ndev}",
+            info.node.name()
+        ))
+    })?;
     let plan = parse_context_plan(&info)?;
     let max_context = plan.max_bound_context().map(PlicContextId::ordinal);
 
@@ -410,9 +347,12 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .map_err(|error| OnProbeError::other(format!("failed to map PLIC: {error:?}")))?;
     // SAFETY: `ioremap_owned` produced a live mapping of `mmio.size()` bytes,
     // with a word-aligned base and space for all bound contexts and sources.
-    let handler = unsafe { Plic::new(mmio.as_nonnull_ptr(), mmio.size()) }.irq_handler();
+    // The mapping lease is stored beside the controlled port, and the frozen
+    // static endpoint table keeps that owner alive; every claim borrows the
+    // stable port inside it until completion.
+    let registers = unsafe { PlicRegisters::new(mmio.as_nonnull_ptr(), mmio.size()) };
 
-    handler
+    registers
         .disable_all_sources(source_count.max_source_id())
         .map_err(|error| {
             OnProbeError::other(format!(
@@ -421,7 +361,7 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
             ))
         })?;
     for (_, context) in plan.contexts().iter() {
-        handler.reset_context(context.ordinal()).map_err(|error| {
+        registers.reset_context(*context).map_err(|error| {
             OnProbeError::other(format!(
                 "[{}] failed to reset PLIC context {}: {error:?}",
                 info.node.name(),
@@ -439,20 +379,30 @@ fn register_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
                 ))
             })?;
 
+    let bound_contexts: Vec<PlicContextId> = plan
+        .contexts()
+        .iter()
+        .map(|(_, context)| *context)
+        .collect();
     let contexts = Arc::new(plan.into_contexts());
     let sources = source_count.max_source_id();
+    let plic: RiscvPlicPort =
+        Plic::new(registers, source_count, &bound_contexts).map_err(|error| {
+            OnProbeError::other(format!(
+                "[{}] failed to build PLIC control port: {error:?}",
+                info.node.name()
+            ))
+        })?;
     let port = Arc::new(PlicRegisterPort {
-        handler,
-        sources,
-        gates: PlicGates::new(sources),
+        plic,
         _mapping: mmio,
     });
 
     let plic = RiscvPlic {
         port: Arc::clone(&port),
         contexts: Arc::clone(&contexts),
-        affinity_by_source: vec![IrqAffinity::Any; source_count.max_source_id() + 1],
-        enabled_by_source: vec![false; source_count.max_source_id() + 1],
+        affinity_by_source: vec![IrqAffinity::Any; sources + 1],
+        enabled_by_source: vec![false; sources + 1],
     };
     info!(
         "RISC-V PLIC {} registered as {domain:?} with CPU contexts {:?}",
@@ -505,33 +455,64 @@ struct RiscvPlic {
     enabled_by_source: Vec<bool>,
 }
 
+fn map_plic_error(error: PlicError) -> IrqError {
+    match error {
+        PlicError::InvalidSource => IrqError::InvalidIrq,
+        PlicError::InvalidContext | PlicError::DuplicateContext | PlicError::MmioTooSmall => {
+            IrqError::Controller
+        }
+    }
+}
+
 impl RiscvPlic {
     fn hwirq_from_source(&self, source: usize) -> Result<rdif_intc::HwIrq, IrqError> {
-        riscv_plic_hwirq_from_source(source, self.port.sources)
+        riscv_plic_hwirq_from_source(source, self.port.plic.source_count())
     }
 
-    fn source_from_hwirq(&self, hwirq: rdif_intc::HwIrq) -> Result<usize, IrqError> {
-        riscv_source_from_plic_hwirq(hwirq, self.port.sources)
+    fn source_from_hwirq(&self, hwirq: rdif_intc::HwIrq) -> Result<SourceId, IrqError> {
+        let source = riscv_source_from_plic_hwirq(hwirq, self.port.plic.source_count())?;
+        SourceId::new(source as u32).map_err(|_| IrqError::InvalidIrq)
     }
 
-    /// Builds the shared control transaction view over this instance.
-    fn control(&self) -> PlicControl<'_> {
-        PlicControl::new(self.port.as_ref(), self.contexts.as_ref(), &self.port.gates)
+    fn target_context(&self, affinity: IrqAffinity) -> Result<Option<PlicContextId>, IrqError> {
+        match affinity {
+            IrqAffinity::Any => Ok(None),
+            IrqAffinity::Fixed(cpu) => self
+                .contexts
+                .get(cpu.0)
+                .copied()
+                .map(Some)
+                .ok_or(IrqError::InvalidCpu),
+        }
     }
 
     /// Enables a source already validated by [`Self::source_from_hwirq`].
-    fn enable_source(&mut self, source: NonZeroU32) -> Result<(), IrqError> {
+    fn enable_source(&mut self, source: SourceId) -> Result<(), IrqError> {
         let source_index = source.get() as usize;
         let affinity = self.affinity_by_source[source_index];
-        self.control().enable_source(source, affinity)?;
+        let target = self.target_context(affinity)?;
+        if target.is_none() && !self.contexts.has_bound() {
+            warn!("PLIC source {} has no supervisor context", source.get());
+            return Err(IrqError::Controller);
+        }
+
+        let port = &self.port.plic;
+        match target {
+            Some(context) => port.enable_source(source, core::slice::from_ref(&context)),
+            None => port.enable_source(source, port.bound_contexts()),
+        }
+        .map_err(map_plic_error)?;
         self.enabled_by_source[source_index] = true;
         Ok(())
     }
 
     /// Disables a source already validated by [`Self::source_from_hwirq`].
-    fn disable_source(&mut self, source: NonZeroU32) -> Result<(), IrqError> {
+    fn disable_source(&mut self, source: SourceId) -> Result<(), IrqError> {
         let source_index = source.get() as usize;
-        self.control().disable_source(source)?;
+        self.port
+            .plic
+            .disable_source(source)
+            .map_err(map_plic_error)?;
         self.enabled_by_source[source_index] = false;
         Ok(())
     }
@@ -540,13 +521,24 @@ impl RiscvPlic {
     /// both the old and the new routing.
     fn set_source_affinity(
         &mut self,
-        source: NonZeroU32,
+        source: SourceId,
         affinity: IrqAffinity,
     ) -> Result<(), IrqError> {
         let source_index = source.get() as usize;
         let was_enabled = self.enabled_by_source[source_index];
-        self.control()
-            .set_source_affinity(source, affinity, was_enabled)?;
+        let target = self.target_context(affinity)?;
+        if was_enabled && target.is_none() && !self.contexts.has_bound() {
+            return Err(IrqError::Controller);
+        }
+
+        let port = &self.port.plic;
+        match target {
+            Some(context) => {
+                port.set_source_affinity(source, core::slice::from_ref(&context), was_enabled)
+            }
+            None => port.set_source_affinity(source, port.bound_contexts(), was_enabled),
+        }
+        .map_err(map_plic_error)?;
         self.affinity_by_source[source_index] = affinity;
         Ok(())
     }
@@ -568,9 +560,29 @@ impl Interface for RiscvPlic {
         hwirq: rdif_intc::HwIrq,
         affinity: rdif_intc::IrqAffinity,
     ) -> Result<(), rdif_intc::IrqError> {
-        let source = NonZeroU32::new(self.source_from_hwirq(hwirq)? as u32)
-            .ok_or(rdif_intc::IrqError::InvalidIrq)?;
+        let source = self.source_from_hwirq(hwirq)?;
         self.set_source_affinity(source, affinity)
+    }
+
+    fn line_state(&self, hwirq: rdif_intc::HwIrq) -> Result<IrqLineState, rdif_intc::IrqError> {
+        let source = self.source_from_hwirq(hwirq)?;
+        let source_index = source.get() as usize;
+        Ok(IrqLineState {
+            affinity: self.affinity_by_source[source_index],
+            enabled: self.enabled_by_source[source_index],
+        })
+    }
+
+    fn reachable_cpus(&self, hwirq: rdif_intc::HwIrq) -> Result<CpuMask, rdif_intc::IrqError> {
+        let _source = self.source_from_hwirq(hwirq)?;
+        let mut cpus = CpuMask::empty();
+        for (cpu_idx, _) in self.contexts.iter() {
+            if cpu_idx >= u128::BITS as usize {
+                return Err(IrqError::Unsupported);
+            }
+            cpus.insert(CpuId(cpu_idx));
+        }
+        Ok(cpus)
     }
 
     fn translate_fdt(
@@ -591,8 +603,7 @@ impl Interface for RiscvPlic {
         hwirq: rdif_intc::HwIrq,
         enabled: bool,
     ) -> Result<(), rdif_intc::IrqError> {
-        let source = NonZeroU32::new(self.source_from_hwirq(hwirq)? as u32)
-            .ok_or(rdif_intc::IrqError::InvalidIrq)?;
+        let source = self.source_from_hwirq(hwirq)?;
         if enabled {
             self.enable_source(source)
         } else {

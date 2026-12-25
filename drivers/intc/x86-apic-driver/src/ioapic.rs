@@ -47,6 +47,15 @@ pub enum PinPolarity {
     ActiveLow,
 }
 
+/// Observed destination and mask state of one I/O APIC redirection entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IoApicInputState {
+    /// Programmed 8-bit APIC destination id.
+    pub destination: u8,
+    /// Whether the redirection entry currently unmasks the input.
+    pub enabled: bool,
+}
+
 /// Translates ACPI-style trigger/polarity into `x2apic` redirection-entry
 /// flags.
 pub fn intx_flags(trigger: TriggerMode, polarity: PinPolarity) -> IrqFlags {
@@ -160,6 +169,18 @@ impl X86IoApic {
             self.ioapic.enable_irq(input);
         }
         Ok(())
+    }
+
+    /// Reads the destination and mask state of redirection entry `input`.
+    pub fn input_state(&mut self, input: u8) -> Result<IoApicInputState, ApicError> {
+        self.check_input(input)?;
+        // SAFETY: `check_input` bounds the index within this chip's
+        // redirection table, and the caller holds the controller lock.
+        let entry = unsafe { self.ioapic.table_entry(input) };
+        Ok(IoApicInputState {
+            destination: entry.dest(),
+            enabled: !entry.flags().contains(IrqFlags::MASKED),
+        })
     }
 
     /// Reprograms only the destination field of redirection entry `input`.

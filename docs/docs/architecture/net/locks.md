@@ -194,7 +194,7 @@ hardware。join 完成后才允许 endpoint/token drop。
 
 ## 12. 禁止模式
 
-- network IRQ 使用 `IrqAffinity::Any`；
+- network IRQ 请求不是 `IrqPlacement::Fixed(owner_cpu)`，或实际目标为 `IrqAffinity::Any`；
 - IRQ callback remote wake/IPI 到另一个 queue CPU；
 - hard IRQ allocation、DMA payload access、smoltcp poll、arbitrary waker 或 gate spin；
 - task 调用 raw hard handler、queue 重新读取并清除 shared IRQ status；

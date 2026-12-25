@@ -1,495 +1,1020 @@
 //! RISC-V Platform-Level Interrupt Controller
+//!
 //! <https://github.com/riscv/riscv-plic-spec/blob/master/riscv-plic.adoc>
 
 #![no_std]
 
-use core::{num::NonZeroU32, ptr::NonNull};
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
-use tock_registers::{
-    register_structs,
-    registers::{ReadOnly, ReadWrite},
+mod claim;
+mod context;
+mod registers;
+mod source;
+
+use alloc::{boxed::Box, vec::Vec};
+use core::marker::PhantomData;
+
+pub use claim::PlicClaim;
+pub use context::PlicContextId;
+use registers::mmio_barrier;
+pub use registers::{
+    CONTEXT_COUNT, PLICRegs, PlicError, PlicRegisterAccess, PlicRegisters, REGISTERS_SIZE,
+    SOURCE_COUNT, required_mapping_size,
 };
+use source::ENABLE_WORD_BITS;
+pub use source::{DEFAULT_PRIORITY, SourceCount, SourceId};
+use spin::Mutex;
 
-/// Number of priority entries in the register layout.
+/// Narrow architectural capability for masking local interrupts around a
+/// short PLIC transaction.
 ///
-/// Source IDs are `1..=SOURCE_COUNT - 1`; source 0 is reserved by the PLIC
-/// specification.
-pub const SOURCE_COUNT: usize = 1024;
-/// Number of context register blocks.
-pub const CONTEXT_COUNT: usize = 15872;
-/// Size of the full register file described by [`PLICRegs`].
-pub const REGISTERS_SIZE: usize = 0x400_0000;
+/// The driver does not depend on an operating system's CPU or lock service.
+/// The platform adapter supplies the implementation; `State` restores the
+/// exact local interrupt state from before `save_disable`.
+pub trait IrqSave {
+    /// Saved local interrupt state.
+    type State: Copy;
 
-const U32_BITS: usize = u32::BITS as usize;
-const PRIORITY_BASE: usize = 0x000000;
-const PENDING_BASE: usize = 0x001000;
-const ENABLE_BASE: usize = 0x002000;
-const ENABLE_CONTEXT_STRIDE: usize = (SOURCE_COUNT / U32_BITS) * 4;
-const CONTEXT_BASE: usize = 0x200000;
-const CONTEXT_STRIDE: usize = 0x1000;
-const CONTEXT_THRESHOLD_OFFSET: usize = 0;
-const CONTEXT_CLAIM_COMPLETE_OFFSET: usize = 4;
+    /// Saves the current local interrupt state and disables local interrupts.
+    fn save_disable() -> Self::State;
 
-register_structs! {
-    ContextLocal {
-        /// Priority Threshold
-        /// - The base address of Priority Thresholds register block is located at 4K alignment starts from offset 0x200000.
-        (0x0000 => priority_threshold: ReadWrite<u32>),
-        /// Interrupt Claim/complete Process
-        /// - The Interrupt Claim Process register is context based and is located at (4K alignment + 4) starts from offset 0x200000.
-        (0x0004 => interrupt_claim_complete: ReadWrite<u32>),
-        (0x0008 => _reserved_0),
-        (0x1000 => @END),
+    /// Restores the state saved by [`IrqSave::save_disable`].
+    fn restore(state: Self::State);
+}
+
+struct SavedIrq<S: IrqSave>(S::State);
+
+impl<S: IrqSave> Drop for SavedIrq<S> {
+    fn drop(&mut self) {
+        S::restore(self.0);
     }
 }
 
-register_structs! {
-    /// PLIC registers
-    pub PLICRegs {
-        /// Interrupt Source Priority #0 to #1023
-        (0x000000 => interrupt_priority: [ReadWrite<u32>; SOURCE_COUNT]),
-        /// Interrupt Pending Bit of Interrupt Source #0 to #N
-        /// 0x001000: Interrupt Source #0 to #31 Pending Bits
-        /// ...
-        /// 0x00107C: Interrupt Source #992 to #1023 Pending Bits
-        (0x001000 => interrupt_pending: [ReadOnly<u32>; SOURCE_COUNT / U32_BITS]),
-        (0x001080 => _reserved_0),
-        /// Interrupt Enable Bit of Interrupt Source #0 to #1023 for 15872 contexts
-        (0x002000 => interrupt_enable: [[ReadWrite<u32>; SOURCE_COUNT / U32_BITS]; CONTEXT_COUNT]),
-        (0x1F2000 => _reserved_1),
-        /// 4096 * 15872 = 65011712(0x3e000 00) bytes
-        /// Priority Threshold for 15872 contexts
-        /// - The base address of Priority Thresholds register block is located at 4K alignment starts from offset 0x200000.
-        /// Interrupt Claim Process for 15872 contexts
-        /// - The Interrupt Claim Process register is context based and is located at (4K alignment + 4) starts from offset 0x200000.
-        /// - The Interrupt Completion registers are context based and located at the same address with Interrupt Claim Process register, which is at (4K alignment + 4) starts from offset 0x200000.
-        (0x200000 => contexts: [ContextLocal; CONTEXT_COUNT]),
-        (0x4000000 => @END),
+struct GateGuard<'a, S: IrqSave> {
+    // Field order is the release order: unlock first, then restore IRQ state.
+    _guard: spin::MutexGuard<'a, ()>,
+    _irq: SavedIrq<S>,
+}
+
+fn lock_gate<S: IrqSave>(gate: &spin::Mutex<()>) -> GateGuard<'_, S> {
+    let irq = SavedIrq::<S>(S::save_disable());
+    let guard = gate.lock();
+    GateGuard {
+        _guard: guard,
+        _irq: irq,
     }
 }
 
-const _: () = assert!(core::mem::size_of::<PLICRegs>() == REGISTERS_SIZE);
-
-/// Failure to access a PLIC register through a validated mapping.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlicError {
-    /// Source 0 or a source ID outside the register layout.
-    InvalidSource,
-    /// Context ordinal outside the register layout.
-    InvalidContext,
-    /// The mapped window does not cover the requested register.
-    MmioTooSmall,
-}
-
-/// Platform-Level Interrupt Controller.
-pub struct Plic {
-    base: NonNull<u8>,
-    size: usize,
-}
-
-unsafe impl Send for Plic {}
-unsafe impl Sync for Plic {}
-
-/// Lock-free PLIC operations used by interrupt entry code.
-#[derive(Clone, Copy)]
-pub struct PlicIrqHandler {
-    base: NonNull<u8>,
-    size: usize,
-}
-
-unsafe impl Send for PlicIrqHandler {}
-unsafe impl Sync for PlicIrqHandler {}
-
-/// Returns the mapping length required to access every register this driver
-/// may touch for `source_count` implemented sources and the highest bound
-/// context.
+/// IRQ-safe gates shared by control transactions and completion.
 ///
-/// Firmware may declare a smaller `reg` window than [`REGISTERS_SIZE`] when
-/// the implementation does not populate the full fixed layout. Callers must
-/// validate the actual mapping against this value before accessing registers.
-pub fn required_mapping_size(
-    source_count: usize,
-    max_context: Option<usize>,
-) -> Result<usize, PlicError> {
-    if source_count == 0 || source_count >= SOURCE_COUNT {
-        return Err(PlicError::InvalidSource);
+/// One gate per source serializes that source's priority, routing and
+/// completion transactions. One gate per enable word serializes the
+/// read-modify-write of each bit map word, so a completion's temporary bit
+/// cannot drop an adjacent source's enable bit. Gates are shared by context,
+/// which is conservative: different contexts use different words, so sharing
+/// only shortens the lock set.
+struct PlicGates {
+    source: Box<[Mutex<()>]>,
+    enable_word: Box<[Mutex<()>]>,
+}
+
+impl PlicGates {
+    fn new(sources: SourceCount) -> Self {
+        let max_source = sources.max_source_id();
+        Self {
+            source: gates(max_source),
+            // Source `s` lives in enable word `s / 32`, so a controller with
+            // `max_source` as its largest source needs `max_source / 32 + 1`
+            // words.
+            enable_word: gates(max_source / ENABLE_WORD_BITS + 1),
+        }
     }
 
-    // Priority entries 0..=source_count are addressable.
-    let mut required = PRIORITY_BASE + (source_count + 1) * core::mem::size_of::<u32>();
-    if let Some(context) = max_context {
-        if context >= CONTEXT_COUNT {
+    fn source_gate(&self, source: SourceId) -> &Mutex<()> {
+        &self.source[source.get() as usize - 1]
+    }
+
+    fn enable_word_gate(&self, source: SourceId) -> &Mutex<()> {
+        &self.enable_word[source.get() as usize / ENABLE_WORD_BITS]
+    }
+
+    /// Reports whether two sources share one hardware enable word.
+    #[cfg(test)]
+    fn shares_enable_word(&self, left: SourceId, right: SourceId) -> bool {
+        core::ptr::eq(self.enable_word_gate(left), self.enable_word_gate(right))
+    }
+
+    fn lock_source<'a, R: PlicRegisterAccess, S: IrqSave>(
+        &'a self,
+        registers: &'a R,
+        source: SourceId,
+    ) -> SourceGate<'a, R, S> {
+        SourceGate {
+            registers,
+            source,
+            gates: self,
+            _guard: lock_gate::<S>(self.source_gate(source)),
+        }
+    }
+}
+
+fn gates(count: usize) -> Box<[Mutex<()>]> {
+    (0..count)
+        .map(|_| Mutex::new(()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+/// Exclusive access to one source, in the fixed source-then-word order.
+struct SourceGate<'a, R: PlicRegisterAccess, S: IrqSave> {
+    registers: &'a R,
+    source: SourceId,
+    gates: &'a PlicGates,
+    _guard: GateGuard<'a, S>,
+}
+
+impl<R: PlicRegisterAccess, S: IrqSave> SourceGate<'_, R, S> {
+    fn set_priority(&self, value: u32) {
+        self.registers.set_source_priority(self.source, value);
+    }
+
+    fn priority(&self) -> u32 {
+        self.registers.source_priority(self.source)
+    }
+
+    /// Writes one context enable bit while holding the gate of its word.
+    fn set_enabled(&self, context: PlicContextId, enabled: bool) {
+        let _word = lock_gate::<S>(self.gates.enable_word_gate(self.source));
+        if enabled {
+            self.registers.enable_source_context(self.source, context);
+        } else {
+            self.registers.disable_source_context(self.source, context);
+        }
+        // Order the MMIO read-modify-write before this CPU releases the word
+        // gate so another CPU cannot acquire the same word with stale ordering.
+        mmio_barrier();
+    }
+
+    fn is_enabled(&self, context: PlicContextId) -> bool {
+        self.registers.is_source_enabled(self.source, context)
+    }
+
+    /// Completes one claim in the context that performed it.
+    ///
+    /// A PLIC ignores a completion write for a source that is disabled in that
+    /// context, so a source masked while its gateway was claimed is
+    /// temporarily re-enabled. Priority zero is programmed for the whole
+    /// window: the temporarily enabled line must not be claimable by another
+    /// context before the completion lands. The saved priority and the
+    /// original enable bit are then restored, and because both values are read
+    /// and written under this source's gate, a concurrent enable or affinity
+    /// transaction cannot interleave with them.
+    fn complete(&self, context: PlicContextId) {
+        if self.is_enabled(context) {
+            self.registers.complete_source_context(self.source, context);
+            mmio_barrier();
+            return;
+        }
+
+        let priority = self.priority();
+        self.set_priority(0);
+        mmio_barrier();
+        self.set_enabled(context, true);
+        mmio_barrier();
+        self.registers.complete_source_context(self.source, context);
+        mmio_barrier();
+        self.set_enabled(context, false);
+        mmio_barrier();
+        self.set_priority(priority);
+        mmio_barrier();
+    }
+}
+
+/// One controlled PLIC port over a hardware register window.
+///
+/// Runtime control transactions and interrupt claims/completion share this
+/// port and its gate set. The port validates the source count, the frozen
+/// bound hardware contexts and every target list before touching MMIO, so a
+/// rejected request performs no partial hardware writes. The raw register
+/// capability remains available separately without heap allocation for early
+/// initialization.
+pub struct Plic<R: PlicRegisterAccess, S: IrqSave> {
+    registers: R,
+    sources: SourceCount,
+    contexts: Box<[PlicContextId]>,
+    gates: PlicGates,
+    _irq: PhantomData<fn() -> S>,
+}
+
+impl<R: PlicRegisterAccess, S: IrqSave> Plic<R, S> {
+    /// Creates one controlled port from raw registers and the instance's
+    /// frozen bound hardware contexts.
+    pub fn new(
+        registers: R,
+        sources: SourceCount,
+        contexts: &[PlicContextId],
+    ) -> Result<Self, PlicError> {
+        for (index, context) in contexts.iter().enumerate() {
+            if contexts[..index].contains(context) {
+                return Err(PlicError::DuplicateContext);
+            }
+        }
+        registers.validate_mapping(
+            sources.max_source_id(),
+            contexts.iter().map(|context| context.ordinal()).max(),
+        )?;
+        Ok(Self {
+            registers,
+            sources,
+            contexts: contexts.into(),
+            gates: PlicGates::new(sources),
+            _irq: PhantomData,
+        })
+    }
+
+    /// Returns the largest source ID accepted by this port.
+    pub const fn source_count(&self) -> usize {
+        self.sources.max_source_id()
+    }
+
+    /// Returns the frozen bound hardware contexts for this instance.
+    pub fn bound_contexts(&self) -> &[PlicContextId] {
+        &self.contexts
+    }
+
+    /// Initializes one bound context's priority threshold.
+    pub fn init_context(&self, context: PlicContextId) -> Result<(), PlicError> {
+        if !self.contexts.contains(&context) {
             return Err(PlicError::InvalidContext);
         }
-        let enable_end = ENABLE_BASE + (context + 1) * ENABLE_CONTEXT_STRIDE;
-        let context_end = CONTEXT_BASE
-            + context * CONTEXT_STRIDE
-            + CONTEXT_CLAIM_COMPLETE_OFFSET
-            + core::mem::size_of::<u32>();
-        required = required.max(enable_end).max(context_end);
+        self.registers.init_context(context);
+        Ok(())
     }
-    Ok(required)
-}
 
-impl Plic {
-    /// Create a new instance of the PLIC from the base address of its mapping.
+    /// Enables `source` on `targets`.
     ///
-    /// # Safety
-    ///
-    /// `base` must be a unique valid pointer to PLIC memory-mapped registers
-    /// and the mapping must remain alive for `size` bytes at least as long as
-    /// this value or any handler derived from it.
-    #[inline]
-    pub const unsafe fn new(base: NonNull<u8>, size: usize) -> Self {
-        Self { base, size }
-    }
-
-    /// Returns the mapped register-window length.
-    pub const fn mapped_size(&self) -> usize {
-        self.size
-    }
-
-    /// Returns a lock-free handler for per-context interrupt entry operations.
-    pub const fn irq_handler(&self) -> PlicIrqHandler {
-        PlicIrqHandler {
-            base: self.base,
-            size: self.size,
-        }
-    }
-
-    /// Validates that the mapped window covers every register used for the
-    /// declared source count and bound context.
-    pub fn check_mapping(
+    /// Fails without committing any hardware change when the source is out of
+    /// range or a target is empty, duplicate, or not bound to this instance.
+    pub fn enable_source(
         &self,
-        source_count: usize,
-        max_context: Option<usize>,
+        source: SourceId,
+        targets: &[PlicContextId],
     ) -> Result<(), PlicError> {
-        let required = required_mapping_size(source_count, max_context)?;
-        if self.size < required {
-            return Err(PlicError::MmioTooSmall);
+        self.validate_source(source)?;
+        self.validate_targets(targets)?;
+
+        let gate = self.gates.lock_source::<R, S>(&self.registers, source);
+        // Priority is raised before the enable bits so no target context can
+        // deliver the source with the reserved "never interrupt" value.
+        gate.set_priority(DEFAULT_PRIORITY);
+        mmio_barrier();
+        for context in targets {
+            gate.set_enabled(*context, true);
         }
         Ok(())
     }
 
-    /// Initialize the PLIC by context, setting the priority threshold to 0.
-    pub fn init_by_context(&mut self, ctx: usize) -> Result<(), PlicError> {
-        self.irq_handler().init_by_context(ctx)
+    /// Disables `source` in every bound context.
+    pub fn disable_source(&self, source: SourceId) -> Result<(), PlicError> {
+        self.validate_source(source)?;
+
+        let gate = self.gates.lock_source::<R, S>(&self.registers, source);
+        for context in self.contexts.iter().copied() {
+            if gate.is_enabled(context) {
+                gate.set_enabled(context, false);
+            }
+        }
+        Ok(())
     }
 
-    /// Reset the PLIC context to a kernel-owned baseline.
+    /// Moves an enabled source to `targets` without arming both routings.
     ///
-    /// Firmware or a previous boot stage may leave interrupt source enable bits
-    /// set. Clear them before enabling supervisor external interrupts so stale
-    /// device IRQs cannot fire before their OS handlers are registered.
-    pub fn reset_context(&mut self, ctx: usize) -> Result<(), PlicError> {
-        self.irq_handler().reset_context(ctx)
+    /// A source that is logically disabled is only re-targeted in software:
+    /// the next enable must not happen before the caller asks for it. Target
+    /// validation still runs before returning so an invalid setter request is
+    /// rejected even while the source is disabled.
+    pub fn set_source_affinity(
+        &self,
+        source: SourceId,
+        targets: &[PlicContextId],
+        was_enabled: bool,
+    ) -> Result<(), PlicError> {
+        self.validate_source(source)?;
+        self.validate_targets(targets)?;
+        if !was_enabled {
+            return Ok(());
+        }
+
+        let gate = self.gates.lock_source::<R, S>(&self.registers, source);
+        for context in self.contexts.iter().copied() {
+            gate.set_enabled(context, false);
+        }
+        mmio_barrier();
+        for context in targets {
+            gate.set_enabled(*context, true);
+        }
+        Ok(())
     }
 
-    /// Disable all interrupt sources by clearing their priorities.
-    pub fn disable_all_sources(&mut self, sources: usize) -> Result<(), PlicError> {
-        self.irq_handler().disable_all_sources(sources)
-    }
-
-    /// Disable every interrupt source in the given context.
-    pub fn disable_context_sources(&mut self, ctx: usize) -> Result<(), PlicError> {
-        self.irq_handler().disable_context_sources(ctx)
-    }
-
-    /// Sets priority for interrupt `source` to `value`.
+    /// Claims the pending source for `context`.
     ///
-    /// Write `0` to priority `value` effectively disables this interrupt `source`, for the priority
-    /// value 0 is reserved for "never interrupt" by the PLIC specification.
-    ///
-    /// The lowest active priority is priority `1`. The maximum priority depends on PLIC implementation
-    /// and can be detected with [`Plic::probe_priority_bits`].
-    ///
-    /// See §4.
-    #[inline]
-    pub fn set_priority(&mut self, source: NonZeroU32, value: u32) -> Result<(), PlicError> {
-        self.irq_handler().set_priority(source, value)
+    /// A raw source outside the configured `riscv,ndev` count is completed in
+    /// the original context before being rejected so the gateway cannot remain
+    /// claimed.
+    pub fn claim(&self, context: PlicContextId) -> Result<Option<PlicClaim<'_, R, S>>, PlicError> {
+        if !self.contexts.contains(&context) {
+            return Err(PlicError::InvalidContext);
+        }
+        let Some(raw) = self.registers.claim_raw_source(context) else {
+            return Ok(None);
+        };
+        match SourceId::new(raw.get()) {
+            Ok(source) if source.get() as usize <= self.sources.max_source_id() => {
+                Ok(Some(PlicClaim::new(self, context, source)))
+            }
+            _ => {
+                self.registers.complete_raw_source(context, raw.get());
+                Err(PlicError::InvalidSource)
+            }
+        }
     }
 
-    /// Gets priority for interrupt `source`.
-    ///
-    /// See §4.
-    #[inline]
-    pub fn get_priority(&self, source: NonZeroU32) -> Result<u32, PlicError> {
-        self.irq_handler().get_priority(source)
+    /// Completes a claim through the port that issued it.
+    pub(crate) fn complete_claim(
+        &self,
+        context: PlicContextId,
+        source: SourceId,
+    ) -> Result<(), PlicError> {
+        self.validate_source(source)?;
+        if !self.contexts.contains(&context) {
+            return Err(PlicError::InvalidContext);
+        }
+
+        let gate = self.gates.lock_source::<R, S>(&self.registers, source);
+        gate.complete(context);
+        Ok(())
     }
 
-    /// Probe maximum level of priority for interrupt `source`.
-    #[inline]
-    pub fn probe_priority_bits(&mut self, source: NonZeroU32) -> Result<u32, PlicError> {
-        self.irq_handler().probe_priority_bits(source)
+    fn validate_source(&self, source: SourceId) -> Result<(), PlicError> {
+        if source.get() as usize > self.sources.max_source_id() {
+            return Err(PlicError::InvalidSource);
+        }
+        Ok(())
     }
 
-    /// Check if interrupt `source` is pending.
-    ///
-    /// See §5.
-    #[inline]
-    pub fn is_pending(&self, source: NonZeroU32) -> Result<bool, PlicError> {
-        self.irq_handler().is_pending(source)
-    }
-
-    /// Enable interrupt `source` in `context`.
-    ///
-    /// See §6.
-    #[inline]
-    pub fn enable(&mut self, source: NonZeroU32, ctx: usize) -> Result<(), PlicError> {
-        self.irq_handler().enable(source, ctx)
-    }
-
-    /// Disable interrupt `source` in `context`.
-    ///
-    /// See §6.
-    #[inline]
-    pub fn disable(&mut self, source: NonZeroU32, ctx: usize) -> Result<(), PlicError> {
-        self.irq_handler().disable(source, ctx)
-    }
-
-    /// Check if interrupt `source` is enabled in `context`.
-    ///
-    /// See §6.
-    #[inline]
-    pub fn is_enabled(&self, source: NonZeroU32, ctx: usize) -> Result<bool, PlicError> {
-        self.irq_handler().is_enabled(source, ctx)
-    }
-
-    /// Get interrupt threshold in `context`.
-    ///
-    /// See §7.
-    #[inline]
-    pub fn get_threshold(&self, ctx: usize) -> Result<u32, PlicError> {
-        self.irq_handler().get_threshold(ctx)
-    }
-
-    /// Set interrupt threshold for `context` to `value`.
-    ///
-    /// See §7.
-    #[inline]
-    pub fn set_threshold(&mut self, ctx: usize, value: u32) -> Result<(), PlicError> {
-        self.irq_handler().set_threshold(ctx, value)
-    }
-
-    /// Probe maximum supported threshold value the `context` supports.
-    #[inline]
-    pub fn probe_threshold_bits(&mut self, ctx: usize) -> Result<u32, PlicError> {
-        self.irq_handler().probe_threshold_bits(ctx)
-    }
-
-    /// Claim an interrupt in `context`, returning its source.
-    ///
-    /// It is always legal for a hart to perform a claim even if `EIP` is not set.
-    /// A hart could set threshold to maximum to disable interrupt notification, but it does not mean
-    /// interrupt source has stopped to send interrupt signals. In this case, hart would instead
-    /// poll for active interrupt by periodically calling the `claim` function.
-    ///
-    /// See §8.
-    #[inline]
-    pub fn claim(&mut self, ctx: usize) -> Result<Option<NonZeroU32>, PlicError> {
-        self.irq_handler().claim(ctx)
-    }
-
-    /// Mark that interrupt identified by `source` is completed in `context`.
-    ///
-    /// See §9.
-    #[inline]
-    pub fn complete(&mut self, ctx: usize, source: NonZeroU32) -> Result<(), PlicError> {
-        self.irq_handler().complete(ctx, source)
+    fn validate_targets(&self, targets: &[PlicContextId]) -> Result<(), PlicError> {
+        if targets.is_empty() {
+            return Err(PlicError::InvalidContext);
+        }
+        for (index, target) in targets.iter().enumerate() {
+            if !self.contexts.contains(target) {
+                return Err(PlicError::InvalidContext);
+            }
+            if targets[..index].contains(target) {
+                return Err(PlicError::DuplicateContext);
+            }
+        }
+        Ok(())
     }
 }
 
-impl PlicIrqHandler {
-    fn priority_offset(source: NonZeroU32) -> Result<usize, PlicError> {
-        let source = source.get() as usize;
-        if source == 0 || source >= SOURCE_COUNT {
-            return Err(PlicError::InvalidSource);
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::{
+        cell::Cell,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+    };
+
+    use spin::Mutex;
+
+    use super::*;
+
+    std::thread_local! {
+        static IRQ_ENABLED: Cell<bool> = const { Cell::new(true) };
+    }
+
+    fn irq_enabled() -> bool {
+        IRQ_ENABLED.with(Cell::get)
+    }
+
+    struct TestIrqSave;
+
+    impl IrqSave for TestIrqSave {
+        type State = bool;
+
+        fn save_disable() -> bool {
+            IRQ_ENABLED.with(|enabled| {
+                let previous = enabled.get();
+                enabled.set(false);
+                previous
+            })
         }
-        Ok(PRIORITY_BASE + source * core::mem::size_of::<u32>())
-    }
 
-    fn pending_offset(source: NonZeroU32) -> Result<usize, PlicError> {
-        let source = source.get() as usize;
-        if source == 0 || source >= SOURCE_COUNT {
-            return Err(PlicError::InvalidSource);
+        fn restore(state: bool) {
+            IRQ_ENABLED.with(|enabled| enabled.set(state));
         }
-        Ok(PENDING_BASE + (source / U32_BITS) * core::mem::size_of::<u32>())
     }
 
-    fn enable_offset(context: usize, source: NonZeroU32) -> Result<usize, PlicError> {
-        let source = source.get() as usize;
-        if source == 0 || source >= SOURCE_COUNT {
-            return Err(PlicError::InvalidSource);
+    type TestPlic = Plic<MockRegisters, TestIrqSave>;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Event {
+        Priority(u32),
+        Enable { context: usize, priority: u32 },
+        Disable { context: usize },
+        Complete { context: usize, accepted: bool },
+        CompleteRaw { context: usize, source: u32 },
+    }
+
+    /// Register model that records the order and the claim conditions of every
+    /// access, and refuses a completion the way hardware does: a source that
+    /// is disabled in the target context is not completed.
+    ///
+    /// Enable bits live in real 32-bit words so a lost read-modify-write can
+    /// clear an adjacent source's bit when the word gate is missing.
+    struct MockState {
+        priorities: Vec<u32>,
+        enable_words: Vec<Vec<u32>>,
+        claims: Vec<Option<core::num::NonZeroU32>>,
+        events: Vec<Event>,
+    }
+
+    struct PausePoint {
+        source: u32,
+        armed: AtomicBool,
+        observed_irq_disabled: AtomicBool,
+        entered: Barrier,
+        release: Barrier,
+    }
+
+    impl PausePoint {
+        fn new(source: u32) -> Self {
+            Self {
+                source,
+                armed: AtomicBool::new(true),
+                observed_irq_disabled: AtomicBool::new(false),
+                entered: Barrier::new(2),
+                release: Barrier::new(2),
+            }
         }
-        if context >= CONTEXT_COUNT {
-            return Err(PlicError::InvalidContext);
+    }
+
+    struct MockRegisters {
+        state: Mutex<MockState>,
+        pause: Option<Arc<PausePoint>>,
+    }
+
+    impl MockRegisters {
+        fn new(sources: usize, contexts: usize) -> Self {
+            let words = sources / ENABLE_WORD_BITS + 1;
+            Self {
+                state: Mutex::new(MockState {
+                    priorities: alloc::vec![0; sources + 1],
+                    enable_words: alloc::vec![alloc::vec![0; words]; contexts],
+                    claims: alloc::vec![None; contexts],
+                    events: Vec::new(),
+                }),
+                pause: None,
+            }
         }
-        Ok(ENABLE_BASE
-            + context * ENABLE_CONTEXT_STRIDE
-            + (source / U32_BITS) * core::mem::size_of::<u32>())
-    }
 
-    fn context_offset(context: usize) -> Result<usize, PlicError> {
-        if context >= CONTEXT_COUNT {
-            return Err(PlicError::InvalidContext);
+        fn with_pause(mut self, pause: Arc<PausePoint>) -> Self {
+            self.pause = Some(pause);
+            self
         }
-        Ok(CONTEXT_BASE + context * CONTEXT_STRIDE)
-    }
 
-    fn read_u32(&self, offset: usize) -> Result<u32, PlicError> {
-        let end = offset
-            .checked_add(core::mem::size_of::<u32>())
-            .ok_or(PlicError::MmioTooSmall)?;
-        if end > self.size {
-            return Err(PlicError::MmioTooSmall);
+        fn events(&self) -> Vec<Event> {
+            self.state.lock().events.clone()
         }
-        // SAFETY: the checked range lies inside the mapping described by
-        // `base`/`size`; the register is volatile MMIO.
-        Ok(unsafe { (self.base.as_ptr().add(offset) as *const u32).read_volatile() })
-    }
 
-    fn write_u32(&self, offset: usize, value: u32) -> Result<(), PlicError> {
-        let end = offset
-            .checked_add(core::mem::size_of::<u32>())
-            .ok_or(PlicError::MmioTooSmall)?;
-        if end > self.size {
-            return Err(PlicError::MmioTooSmall);
+        fn clear_events(&self) {
+            self.state.lock().events.clear();
         }
-        // SAFETY: the checked range lies inside the mapping described by
-        // `base`/`size`; the register is volatile MMIO.
-        unsafe { (self.base.as_ptr().add(offset) as *mut u32).write_volatile(value) };
-        Ok(())
-    }
 
-    fn read_modify_write_u32(&self, offset: usize, mask: u32, value: u32) -> Result<(), PlicError> {
-        let current = self.read_u32(offset)?;
-        self.write_u32(offset, (current & !mask) | (value & mask))
-    }
-
-    /// Initialize the PLIC by context, setting the priority threshold to 0.
-    pub fn init_by_context(&self, ctx: usize) -> Result<(), PlicError> {
-        let offset = Self::context_offset(ctx)? + CONTEXT_THRESHOLD_OFFSET;
-        self.write_u32(offset, 0)
-    }
-
-    /// Reset the PLIC context to a kernel-owned baseline.
-    pub fn reset_context(&self, ctx: usize) -> Result<(), PlicError> {
-        self.disable_context_sources(ctx)?;
-        self.init_by_context(ctx)
-    }
-
-    /// Disable all interrupt sources by clearing their priorities.
-    pub fn disable_all_sources(&self, sources: usize) -> Result<(), PlicError> {
-        if sources >= SOURCE_COUNT {
-            return Err(PlicError::InvalidSource);
+        fn priority(&self, source: u32) -> u32 {
+            self.state.lock().priorities[source as usize]
         }
-        for source in 1..=sources {
-            let source = NonZeroU32::new(source as u32).expect("source starts at one");
-            self.set_priority(source, 0)?;
+
+        fn is_armed(&self, source: u32, context: usize) -> bool {
+            let state = self.state.lock();
+            let source = source as usize;
+            state.enable_words[context][source / ENABLE_WORD_BITS]
+                & (1u32 << (source % ENABLE_WORD_BITS))
+                != 0
         }
-        Ok(())
-    }
 
-    /// Disable every interrupt source in the given context.
-    pub fn disable_context_sources(&self, ctx: usize) -> Result<(), PlicError> {
-        Self::context_offset(ctx)?;
-        let row = ENABLE_BASE + ctx * ENABLE_CONTEXT_STRIDE;
-        for word in 0..(SOURCE_COUNT / U32_BITS) {
-            self.write_u32(row + word * core::mem::size_of::<u32>(), 0)?;
+        fn set_claim(&self, context: usize, source: u32) {
+            self.state.lock().claims[context] = core::num::NonZeroU32::new(source);
         }
-        Ok(())
-    }
 
-    /// Sets priority for interrupt `source` to `value`.
-    #[inline]
-    pub fn set_priority(&self, source: NonZeroU32, value: u32) -> Result<(), PlicError> {
-        let offset = Self::priority_offset(source)?;
-        self.write_u32(offset, value)
-    }
-
-    /// Gets priority for interrupt `source`.
-    #[inline]
-    pub fn get_priority(&self, source: NonZeroU32) -> Result<u32, PlicError> {
-        let offset = Self::priority_offset(source)?;
-        self.read_u32(offset)
-    }
-
-    /// Probe maximum level of priority for interrupt `source`.
-    #[inline]
-    pub fn probe_priority_bits(&self, source: NonZeroU32) -> Result<u32, PlicError> {
-        let offset = Self::priority_offset(source)?;
-        self.write_u32(offset, !0)?;
-        self.read_u32(offset)
-    }
-
-    /// Check if interrupt `source` is pending.
-    #[inline]
-    pub fn is_pending(&self, source: NonZeroU32) -> Result<bool, PlicError> {
-        let offset = Self::pending_offset(source)?;
-        let field = 1u32 << (source.get() % U32_BITS as u32);
-        Ok(self.read_u32(offset)? & field != 0)
-    }
-
-    /// Enable interrupt `source` in `context`.
-    #[inline]
-    pub fn enable(&self, source: NonZeroU32, ctx: usize) -> Result<(), PlicError> {
-        let offset = Self::enable_offset(ctx, source)?;
-        let field = 1u32 << (source.get() % U32_BITS as u32);
-        self.read_modify_write_u32(offset, field, field)
-    }
-
-    /// Disable interrupt `source` in `context`.
-    #[inline]
-    pub fn disable(&self, source: NonZeroU32, ctx: usize) -> Result<(), PlicError> {
-        let offset = Self::enable_offset(ctx, source)?;
-        let field = 1u32 << (source.get() % U32_BITS as u32);
-        self.read_modify_write_u32(offset, field, 0)
-    }
-
-    /// Check if interrupt `source` is enabled in `context`.
-    #[inline]
-    pub fn is_enabled(&self, source: NonZeroU32, ctx: usize) -> Result<bool, PlicError> {
-        let offset = Self::enable_offset(ctx, source)?;
-        let field = 1u32 << (source.get() % U32_BITS as u32);
-        Ok(self.read_u32(offset)? & field != 0)
-    }
-
-    /// Get interrupt threshold in `context`.
-    #[inline]
-    pub fn get_threshold(&self, ctx: usize) -> Result<u32, PlicError> {
-        let offset = Self::context_offset(ctx)? + CONTEXT_THRESHOLD_OFFSET;
-        self.read_u32(offset)
-    }
-
-    /// Set interrupt threshold for `context` to `value`.
-    #[inline]
-    pub fn set_threshold(&self, ctx: usize, value: u32) -> Result<(), PlicError> {
-        let offset = Self::context_offset(ctx)? + CONTEXT_THRESHOLD_OFFSET;
-        self.write_u32(offset, value)
-    }
-
-    /// Probe maximum supported threshold value the `context` supports.
-    #[inline]
-    pub fn probe_threshold_bits(&self, ctx: usize) -> Result<u32, PlicError> {
-        let offset = Self::context_offset(ctx)? + CONTEXT_THRESHOLD_OFFSET;
-        self.write_u32(offset, !0)?;
-        self.read_u32(offset)
-    }
-
-    /// Claim an interrupt in `context`, returning its source.
-    #[inline]
-    pub fn claim(&self, ctx: usize) -> Result<Option<NonZeroU32>, PlicError> {
-        let offset = Self::context_offset(ctx)? + CONTEXT_CLAIM_COMPLETE_OFFSET;
-        Ok(NonZeroU32::new(self.read_u32(offset)?))
-    }
-
-    /// Mark that interrupt identified by `source` is completed in `context`.
-    #[inline]
-    pub fn complete(&self, ctx: usize, source: NonZeroU32) -> Result<(), PlicError> {
-        if source.get() as usize >= SOURCE_COUNT {
-            return Err(PlicError::InvalidSource);
+        fn wait_for_enable_pause(&self, source: SourceId) {
+            let Some(pause) = &self.pause else {
+                return;
+            };
+            if pause.source == source.get() && pause.armed.swap(false, Ordering::AcqRel) {
+                pause
+                    .observed_irq_disabled
+                    .store(!irq_enabled(), Ordering::Release);
+                pause.entered.wait();
+                pause.release.wait();
+            }
         }
-        let offset = Self::context_offset(ctx)? + CONTEXT_CLAIM_COMPLETE_OFFSET;
-        self.write_u32(offset, source.get())
+    }
+
+    impl PlicRegisterAccess for MockRegisters {
+        fn source_priority(&self, source: SourceId) -> u32 {
+            self.state.lock().priorities[source.get() as usize]
+        }
+
+        fn set_source_priority(&self, source: SourceId, value: u32) {
+            let mut state = self.state.lock();
+            state.priorities[source.get() as usize] = value;
+            state.events.push(Event::Priority(value));
+        }
+
+        fn is_source_enabled(&self, source: SourceId, context: PlicContextId) -> bool {
+            let state = self.state.lock();
+            let source = source.get() as usize;
+            state.enable_words[context.ordinal()][source / ENABLE_WORD_BITS]
+                & (1u32 << (source % ENABLE_WORD_BITS))
+                != 0
+        }
+
+        fn enable_source_context(&self, source: SourceId, context: PlicContextId) {
+            let source_index = source.get() as usize;
+            let word = source_index / ENABLE_WORD_BITS;
+            let bit = 1u32 << (source_index % ENABLE_WORD_BITS);
+            // Model a non-atomic MMIO read-modify-write: read the word, allow
+            // the controlled port's tests to pause, then write back the stale
+            // word. The word gate must keep another source from interleaving.
+            let current = {
+                let state = self.state.lock();
+                state.enable_words[context.ordinal()][word]
+            };
+            self.wait_for_enable_pause(source);
+            let mut state = self.state.lock();
+            state.enable_words[context.ordinal()][word] = current | bit;
+            let priority = state.priorities[source_index];
+            state.events.push(Event::Enable {
+                context: context.ordinal(),
+                priority,
+            });
+        }
+
+        fn disable_source_context(&self, source: SourceId, context: PlicContextId) {
+            let source_index = source.get() as usize;
+            let word = source_index / ENABLE_WORD_BITS;
+            let bit = 1u32 << (source_index % ENABLE_WORD_BITS);
+            let mut state = self.state.lock();
+            state.enable_words[context.ordinal()][word] &= !bit;
+            state.events.push(Event::Disable {
+                context: context.ordinal(),
+            });
+        }
+
+        fn complete_source_context(&self, source: SourceId, context: PlicContextId) {
+            let source_index = source.get() as usize;
+            let word = source_index / ENABLE_WORD_BITS;
+            let bit = 1u32 << (source_index % ENABLE_WORD_BITS);
+            let mut state = self.state.lock();
+            let accepted = state.enable_words[context.ordinal()][word] & bit != 0;
+            state.events.push(Event::Complete {
+                context: context.ordinal(),
+                accepted,
+            });
+        }
+
+        fn claim_raw_source(&self, context: PlicContextId) -> Option<core::num::NonZeroU32> {
+            self.state.lock().claims[context.ordinal()].take()
+        }
+
+        fn complete_raw_source(&self, context: PlicContextId, source: u32) {
+            self.state.lock().events.push(Event::CompleteRaw {
+                context: context.ordinal(),
+                source,
+            });
+        }
+
+        fn init_context(&self, _context: PlicContextId) {}
+    }
+
+    fn context(ordinal: usize) -> PlicContextId {
+        PlicContextId::new(ordinal).unwrap()
+    }
+
+    fn contexts(slots: &[usize]) -> Vec<PlicContextId> {
+        slots.iter().map(|ordinal| context(*ordinal)).collect()
+    }
+
+    fn source(id: u32) -> SourceId {
+        SourceId::new(id).unwrap()
+    }
+
+    fn sources(count: u32) -> SourceCount {
+        SourceCount::new(count).unwrap()
+    }
+
+    fn plic(registers: MockRegisters, count: u32, contexts: &[PlicContextId]) -> TestPlic {
+        Plic::new(registers, sources(count), contexts).unwrap()
+    }
+
+    #[test]
+    fn unbound_context_table_rejects_enable_before_programming_priority() {
+        let control = plic(MockRegisters::new(4, 0), 4, &[]);
+
+        assert_eq!(
+            control.enable_source(source(1), control.bound_contexts()),
+            Err(PlicError::InvalidContext)
+        );
+        assert!(control.registers.events().is_empty());
+        assert_eq!(control.registers.priority(1), 0);
+        assert!(irq_enabled());
+
+        let control: TestPlic = Plic::new(MockRegisters::new(4, 2), sources(4), &[]).unwrap();
+        assert_eq!(
+            control.enable_source(source(1), control.bound_contexts()),
+            Err(PlicError::InvalidContext)
+        );
+        assert!(control.registers.events().is_empty());
+    }
+
+    #[test]
+    fn invalid_sources_targets_and_contexts_are_rejected_before_any_write() {
+        let control = plic(MockRegisters::new(4, 1), 4, &contexts(&[0]));
+
+        assert_eq!(
+            control.enable_source(source(5), &contexts(&[0])),
+            Err(PlicError::InvalidSource)
+        );
+        assert_eq!(
+            control.enable_source(source(1), &contexts(&[1])),
+            Err(PlicError::InvalidContext)
+        );
+        assert_eq!(
+            control.set_source_affinity(source(1), &contexts(&[1]), true),
+            Err(PlicError::InvalidContext)
+        );
+        assert_eq!(
+            control.set_source_affinity(source(1), &contexts(&[1]), false),
+            Err(PlicError::InvalidContext)
+        );
+        assert_eq!(
+            control.enable_source(source(1), &[]),
+            Err(PlicError::InvalidContext)
+        );
+        assert!(control.registers.events().is_empty());
+        assert_eq!(control.registers.priority(1), 0);
+    }
+
+    #[test]
+    fn fixed_affinity_arms_only_the_selected_context() {
+        let registers = MockRegisters::new(40, 2);
+        // Source 31 shares the enable word of source 1; it must survive the
+        // transaction even though both are written through one word gate.
+        registers.enable_source_context(source(31), context(0));
+        registers.clear_events();
+
+        let control = plic(registers, 40, &contexts(&[0, 1]));
+
+        control.enable_source(source(1), &contexts(&[1])).unwrap();
+
+        let registers = &control.registers;
+        assert_eq!(
+            registers.events(),
+            alloc::vec![
+                Event::Priority(DEFAULT_PRIORITY),
+                Event::Enable {
+                    context: 1,
+                    priority: DEFAULT_PRIORITY,
+                },
+            ]
+        );
+        assert!(!registers.is_armed(1, 0));
+        assert!(registers.is_armed(1, 1));
+        assert!(registers.is_armed(31, 0));
+        assert!(irq_enabled());
+    }
+
+    #[test]
+    fn disabled_affinity_change_does_not_arm_hardware() {
+        let control = plic(MockRegisters::new(4, 2), 4, &contexts(&[0, 1]));
+
+        control
+            .set_source_affinity(source(1), &contexts(&[1]), false)
+            .unwrap();
+
+        assert!(control.registers.events().is_empty());
+        assert!(!control.registers.is_armed(1, 0));
+        assert!(!control.registers.is_armed(1, 1));
+    }
+
+    #[test]
+    fn affinity_change_clears_the_old_context_before_arming_the_new_one() {
+        let control = plic(MockRegisters::new(4, 2), 4, &contexts(&[0, 1]));
+
+        control.enable_source(source(1), &contexts(&[0])).unwrap();
+        control.registers.clear_events();
+
+        control
+            .set_source_affinity(source(1), &contexts(&[1]), true)
+            .unwrap();
+
+        // Every bound context is cleared before the new target is armed, so
+        // the source is never armed on the old and the new routing at once.
+        assert_eq!(
+            control.registers.events(),
+            alloc::vec![
+                Event::Disable { context: 0 },
+                Event::Disable { context: 1 },
+                Event::Enable {
+                    context: 1,
+                    priority: DEFAULT_PRIORITY,
+                },
+            ]
+        );
+        assert!(!control.registers.is_armed(1, 0));
+        assert!(control.registers.is_armed(1, 1));
+    }
+
+    #[test]
+    fn masked_target_completion_re_enables_under_priority_zero_and_restores_state() {
+        let registers = MockRegisters::new(40, 2);
+        let control = plic(registers, 40, &contexts(&[0, 1]));
+
+        control.enable_source(source(1), &contexts(&[0])).unwrap();
+        // A neighbour source in the same enable word must keep its bit.
+        control
+            .registers
+            .enable_source_context(source(31), context(0));
+        control.disable_source(source(1)).unwrap();
+        control.registers.clear_events();
+        control.registers.set_claim(0, 1);
+        let claim = control.claim(context(0)).unwrap().unwrap();
+
+        claim.try_complete().unwrap();
+
+        assert_eq!(
+            control.registers.events(),
+            alloc::vec![
+                Event::Priority(0),
+                Event::Enable {
+                    context: 0,
+                    priority: 0,
+                },
+                Event::Complete {
+                    context: 0,
+                    accepted: true,
+                },
+                Event::Disable { context: 0 },
+                Event::Priority(DEFAULT_PRIORITY),
+            ]
+        );
+        assert!(!control.registers.is_armed(1, 0));
+        assert!(control.registers.is_armed(31, 0));
+        assert_eq!(control.registers.priority(1), DEFAULT_PRIORITY);
+    }
+
+    #[test]
+    fn enabled_target_completion_writes_once_without_touching_routing() {
+        let registers = MockRegisters::new(4, 2);
+        let control = plic(registers, 4, &contexts(&[0, 1]));
+
+        control.enable_source(source(1), &contexts(&[1])).unwrap();
+        control.registers.clear_events();
+        control.registers.set_claim(1, 1);
+        let claim = control.claim(context(1)).unwrap().unwrap();
+
+        claim.try_complete().unwrap();
+
+        assert_eq!(
+            control.registers.events(),
+            alloc::vec![Event::Complete {
+                context: 1,
+                accepted: true,
+            }]
+        );
+        assert!(control.registers.is_armed(1, 1));
+        assert_eq!(control.registers.priority(1), DEFAULT_PRIORITY);
+    }
+
+    #[test]
+    fn completion_after_migration_uses_the_original_context_once() {
+        let control = plic(MockRegisters::new(40, 2), 40, &contexts(&[0, 1]));
+
+        control.enable_source(source(1), &contexts(&[0])).unwrap();
+        control
+            .set_source_affinity(source(1), &contexts(&[1]), true)
+            .unwrap();
+        control.registers.clear_events();
+        control.registers.set_claim(0, 1);
+        let claim = control.claim(context(0)).unwrap().unwrap();
+
+        claim.try_complete().unwrap();
+
+        assert_eq!(
+            control.registers.events(),
+            alloc::vec![
+                Event::Priority(0),
+                Event::Enable {
+                    context: 0,
+                    priority: 0,
+                },
+                Event::Complete {
+                    context: 0,
+                    accepted: true,
+                },
+                Event::Disable { context: 0 },
+                Event::Priority(DEFAULT_PRIORITY),
+            ]
+        );
+        assert!(!control.registers.is_armed(1, 0));
+        assert!(control.registers.is_armed(1, 1));
+        assert_eq!(control.registers.priority(1), DEFAULT_PRIORITY);
+    }
+
+    #[test]
+    fn concurrent_enable_in_same_word_holds_gate_and_preserves_neighbor_bit() {
+        let pause = Arc::new(PausePoint::new(1));
+        let registers = MockRegisters::new(40, 2).with_pause(Arc::clone(&pause));
+        let control = Arc::new(plic(registers, 40, &contexts(&[0, 1])));
+
+        let first = Arc::clone(&control);
+        let first_thread = thread::spawn(move || {
+            assert!(irq_enabled());
+            first.enable_source(source(1), &contexts(&[0])).unwrap();
+            assert!(irq_enabled());
+        });
+
+        // The first enable is paused between its MMIO read and write while
+        // holding both its source gate and the shared enable word gate.
+        pause.entered.wait();
+        assert!(pause.observed_irq_disabled.load(Ordering::Acquire));
+        assert!(control.gates.source_gate(source(1)).try_lock().is_none());
+        assert!(control.gates.source_gate(source(31)).try_lock().is_some());
+        assert!(
+            control
+                .gates
+                .enable_word_gate(source(31))
+                .try_lock()
+                .is_none()
+        );
+        assert!(
+            control
+                .gates
+                .enable_word_gate(source(32))
+                .try_lock()
+                .is_some()
+        );
+
+        let second = Arc::clone(&control);
+        let second_thread = thread::spawn(move || {
+            second.enable_source(source(31), &contexts(&[0])).unwrap();
+        });
+        pause.release.wait();
+        first_thread.join().unwrap();
+        second_thread.join().unwrap();
+
+        assert!(control.registers.is_armed(1, 0));
+        assert!(control.registers.is_armed(31, 0));
+        assert!(irq_enabled());
+    }
+
+    #[test]
+    fn two_instances_with_the_same_source_keep_claim_completion_on_their_port() {
+        let first = plic(MockRegisters::new(8, 1), 8, &contexts(&[0]));
+        let second = plic(MockRegisters::new(8, 1), 8, &contexts(&[0]));
+
+        first.enable_source(source(5), &contexts(&[0])).unwrap();
+        second.enable_source(source(5), &contexts(&[0])).unwrap();
+        first.disable_source(source(5)).unwrap();
+        first.registers.clear_events();
+
+        first.registers.set_claim(0, 5);
+        let claim = first.claim(context(0)).unwrap().unwrap();
+        assert_eq!(claim.source(), source(5));
+        assert_eq!(claim.context(), context(0));
+        claim.try_complete().unwrap();
+
+        assert_eq!(
+            first.registers.events(),
+            alloc::vec![
+                Event::Priority(0),
+                Event::Enable {
+                    context: 0,
+                    priority: 0,
+                },
+                Event::Complete {
+                    context: 0,
+                    accepted: true,
+                },
+                Event::Disable { context: 0 },
+                Event::Priority(DEFAULT_PRIORITY),
+            ]
+        );
+        assert!(!first.registers.is_armed(5, 0));
+        assert_eq!(first.registers.priority(5), DEFAULT_PRIORITY);
+        assert!(second.registers.is_armed(5, 0));
+        assert_eq!(
+            second.registers.events(),
+            alloc::vec![
+                Event::Priority(DEFAULT_PRIORITY),
+                Event::Enable {
+                    context: 0,
+                    priority: DEFAULT_PRIORITY,
+                },
+            ]
+        );
+        // The claim token only borrows the first port; the sequence above
+        // proves completing it touched only that port's hardware state.
+        assert!(irq_enabled());
+    }
+
+    #[test]
+    fn duplicate_or_unbound_target_contexts_are_rejected_before_any_write() {
+        let control = plic(MockRegisters::new(8, 2), 8, &contexts(&[0, 1]));
+
+        assert_eq!(
+            control.enable_source(source(1), &contexts(&[0, 0])),
+            Err(PlicError::DuplicateContext)
+        );
+        assert_eq!(
+            control.enable_source(source(1), &contexts(&[0, 2])),
+            Err(PlicError::InvalidContext)
+        );
+        assert!(control.registers.events().is_empty());
+        assert_eq!(control.registers.priority(1), 0);
+
+        let result: Result<TestPlic, _> =
+            Plic::new(MockRegisters::new(8, 2), sources(8), &contexts(&[0, 0]));
+        assert!(matches!(result, Err(PlicError::DuplicateContext)));
+    }
+
+    #[test]
+    fn unexpected_claim_is_completed_in_its_original_context() {
+        let control = plic(MockRegisters::new(8, 1), 8, &contexts(&[0]));
+        control.registers.set_claim(0, 9);
+
+        assert!(matches!(
+            control.claim(context(0)),
+            Err(PlicError::InvalidSource)
+        ));
+        assert_eq!(
+            control.registers.events(),
+            alloc::vec![Event::CompleteRaw {
+                context: 0,
+                source: 9,
+            }]
+        );
+    }
+
+    #[test]
+    fn gate_guard_restores_enabled_and_disabled_nested_irq_states() {
+        let source_gate = Mutex::new(());
+        let word_gate = Mutex::new(());
+
+        assert!(irq_enabled());
+        {
+            let _outer = lock_gate::<TestIrqSave>(&source_gate);
+            assert!(!irq_enabled());
+            {
+                let _inner = lock_gate::<TestIrqSave>(&word_gate);
+                assert!(!irq_enabled());
+            }
+            assert!(!irq_enabled());
+        }
+        assert!(irq_enabled());
+
+        IRQ_ENABLED.with(|enabled| enabled.set(false));
+        {
+            let _outer = lock_gate::<TestIrqSave>(&source_gate);
+            assert!(!irq_enabled());
+            {
+                let _inner = lock_gate::<TestIrqSave>(&word_gate);
+                assert!(!irq_enabled());
+            }
+            assert!(!irq_enabled());
+        }
+        assert!(!irq_enabled());
+        IRQ_ENABLED.with(|enabled| enabled.set(true));
+    }
+
+    #[test]
+    fn enable_word_gates_follow_the_plic_source_word_layout() {
+        let gates = PlicGates::new(sources(40));
+
+        // Word 0 holds sources 1..=31, word 1 holds 32..=63. The gate index
+        // must match the hardware word the driver read-modify-writes, or two
+        // concurrent enables of sources 32 and 33 can lose each other's bit.
+        assert!(gates.shares_enable_word(source(1), source(31)));
+        assert!(!gates.shares_enable_word(source(1), source(32)));
+        assert!(gates.shares_enable_word(source(32), source(33)));
+        assert!(gates.shares_enable_word(source(33), source(40)));
     }
 }

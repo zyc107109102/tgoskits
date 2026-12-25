@@ -388,13 +388,18 @@ impl Starry {
     ) -> anyhow::Result<()> {
         let _boot_entropy = boot_entropy::prepare_for_secure_wifi(&mut board_config)?;
         let output = self.build_artifact(request, cargo.clone()).await?;
-        let symbol_initramfs = crate::execution::qemu::prepare_initramfs_with_symbols(
-            board_config.boot.initramfs.as_deref().map(Path::new),
+        let case_dir = board_config_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("board configuration path has no parent"))?;
+        let busybox = crate::execution::qemu::load_board_busybox_input(case_dir)?;
+        let _board_initramfs = crate::execution::qemu::prepare_board_initramfs(
+            self.app.workspace_root(),
+            self.app.target_dir(),
+            &request.arch,
             &output.elf_path().with_extension("axbt"),
+            busybox.as_ref(),
+            &mut board_config.boot,
         )?;
-        if let Some(archive) = &symbol_initramfs {
-            board_config.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
-        }
         let board_request = match session_assets {
             Some(assets) => {
                 println!(

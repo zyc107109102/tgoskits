@@ -38,8 +38,9 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ax_hal::irq::{IrqContext, IrqId, IrqReturn};
+use ax_hal::irq::{CpuId, CpuMask, IrqContext, IrqError, IrqHandle, IrqId, IrqReturn};
 use kbpf_basic::linux_bpf::perf_event_mmap_page;
+use spin::Once;
 
 use super::{
     counting::CounterExtender,
@@ -53,7 +54,7 @@ use crate::{
     task::{PidNamespaceId, TgidNumber, TidNumber, future::IrqNotify, try_current_user_irq_view},
 };
 
-fn pmu_irq() -> Result<IrqId, ax_hal::irq::IrqError> {
+fn pmu_irq() -> Result<IrqId, IrqError> {
     ax_hal::pmu::irq()
 }
 
@@ -508,11 +509,20 @@ static COUNTING_REGISTRY: SamplingRegistry<Arc<RawSpinLock<CounterExtender>>> =
 /// teardown token can never match the next event that occupies the same index.
 static NEXT_REGISTRATION_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Whether [`pmu_overflow_handler`] has been registered with the IRQ framework.
+/// Published PMU IRQ registration.
 ///
 /// Registration is process-global and idempotent: the handler walks the per-CPU
-/// registry, so a single action installed on all CPUs suffices.
-static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// registry, so a single action installed on all worker CPUs suffices. The
+/// retained handle is never disabled or freed, and registration requests
+/// `AutoEnable::Yes`, so publication plus CPU membership proves the controller
+/// line is enabled on that CPU.
+struct PmuIrqRegistration {
+    _handle: IrqHandle,
+    cpus: CpuMask,
+}
+
+/// Completed PMU IRQ registration, published only after request success.
+static PMU_IRQ_REGISTRATION: Once<PmuIrqRegistration> = Once::new();
 
 /// Mutates the current CPU's sampling registry without exposing a reference
 /// beyond the CPU-local exclusive-access scope.
@@ -715,33 +725,45 @@ pub fn replace_output(
 /// Ensures [`pmu_overflow_handler`] is registered with the IRQ framework.
 ///
 /// This process-context operation may allocate inside IRQ registration and must
-/// run before scheduler hooks can arm a sampling event.
-pub fn ensure_pmu_irq_registered() -> Result<(), ax_hal::irq::IrqError> {
-    let pmu_irq = pmu_irq()?;
-    if REGISTERED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let mut cpus = ax_hal::irq::CpuMask::empty();
+/// run before scheduler hooks can arm a sampling event. `spin::Once::try_call_once`
+/// runs one initializer at a time: concurrent callers wait without holding a
+/// lock across the registration's IPIs, and a failed attempt restores the
+/// `Incomplete` state for a later retry.
+pub fn ensure_pmu_irq_registered() -> Result<(), IrqError> {
+    PMU_IRQ_REGISTRATION.try_call_once(|| -> Result<PmuIrqRegistration, IrqError> {
+        let irq = pmu_irq()?;
+        let mut cpus = CpuMask::empty();
         for cpu in super::cpu_worker::worker_cpus() {
-            cpus.insert(ax_hal::irq::CpuId(cpu));
+            if cpu >= u128::BITS as usize {
+                return Err(IrqError::InvalidCpu);
+            }
+            cpus.insert(CpuId(cpu));
         }
         // Mirror the timer's unit-data pattern: the handler does not use `data`.
-        if let Err(err) = ax_hal::irq::request_percpu_irq(pmu_irq, cpus, pmu_overflow_handler) {
-            // Roll back so a later open can retry registration.
-            REGISTERED.store(false, Ordering::Release);
-            return Err(err);
-        }
-    }
+        let handle = ax_hal::irq::request_percpu_irq(irq, cpus, pmu_overflow_handler)?;
+        Ok(PmuIrqRegistration {
+            _handle: handle,
+            cpus,
+        })
+    })?;
     Ok(())
 }
 
-/// Enables the already-registered PMU PPI on the current owner CPU.
+/// Verifies the registered PMU PPI covers the current owner CPU.
 ///
-/// This is bounded and allocation-free, so a scheduler hook may call it before
-/// publishing the local sampling slot.
-pub fn enable_local_pmu_irq() -> Result<(), ax_hal::irq::IrqError> {
-    ax_hal::irq::set_enable(pmu_irq()?, true)
+/// Registration requests `AutoEnable::Yes` for every worker CPU, and the
+/// retained handle is never disabled or freed. Publication therefore proves
+/// the controller line is already enabled; `Once::get` only observes completed
+/// publication and never waits on an initializer, keeping scheduler hooks
+/// allocation-free, lock-free, and non-blocking with local IRQs disabled.
+pub fn enable_local_pmu_irq() -> Result<(), IrqError> {
+    let registration = PMU_IRQ_REGISTRATION.get().ok_or(IrqError::NotFound)?;
+    let cpu = CpuId(ax_hal::percpu::this_cpu_id());
+    if registration.cpus.contains(cpu) {
+        Ok(())
+    } else {
+        Err(IrqError::InvalidCpu)
+    }
 }
 
 fn service_overflowed_slots(

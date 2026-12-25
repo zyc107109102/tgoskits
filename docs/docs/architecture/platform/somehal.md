@@ -123,13 +123,13 @@ pub fn rdrive_setup() {
 
 ## irq — IRQ domain 注册表
 
-`platforms/somehal/src/irq/domain.rs` 维护 IRQ domain 控制面表，`irq/mod.rs` 保持对外入口，`irq/endpoint.rs` 保存共享 CPU 入口表。固定身份只有 `0`（legacy 兼容）、`1`（x86 LAPIC）和 `u16::MAX`（CPU-local trap cause）；控制器域从 `2` 起单调分配，启动到关机不复用。
+`platforms/somehal/src/irq/` 按职责拆分：`domain.rs` 的 `IrqDomainTable` 维护域注册、身份与祖先关系，`route.rs` 保存冻结的固定路由切片与受控运行时路由，`control.rs` 在控制器锁内执行控制操作，`active.rs` 编排 `begin_irq`、逻辑 ID 解析与完成，`topology.rs` 按固定顺序完成启动拓扑收尾，`endpoint.rs` 保存冻结的 CPU 端点表，`mod.rs` 保持公共入口。固定身份只有 `0`（legacy 兼容）、`1`（x86 LAPIC）和 `u16::MAX`（CPU-local trap cause）；控制器域从 `2` 起单调分配，启动到关机不复用。
 
 ```rust
 static IRQ_DOMAINS: RawSpinLock<IrqDomainTable> = RawSpinLock::new(IrqDomainTable::new());
 
 pub enum IrqDomainKind {
-    X86IoApic, X86Msi, AArch64Gic, RiscvPlic,
+    X86IoApic, X86Msi, AArch64Gic, RiscvPlic, RiscvAplic,
     LoongArchEioIntc, LoongArchPchPic, LoongArchLioIntc, MsiParent, PciMsix,
 }
 
@@ -147,20 +147,21 @@ pub struct IrqDomain {
 
 | 函数 | 作用 |
 | --- | --- |
-| `register_root(owner, kind, instance)` | 注册根域并返回动态分配的 id；同一注册键重试返回原 id |
-| `register_child(owner, parent, kind, instance)` | 注册子域，父域必须已登记 |
+| `register_root(owner, kind, instance)` | 注册根域并返回动态分配的 id；同一 `IrqDomainInstanceKey` 键重试返回原 id |
+| `register_child(owner, parent, kind, instance)` | 注册子域，父域必须已登记；运行期 MSI 等子域仍可发布 |
 | `domain_by_id` | 按运行期身份查询单个域 |
 | `domains_by_owner` / `domains_by_kind` | 返回匹配域快照，允许多实例 |
 | `unique_domain(kind)` | 仅用于确实要求唯一实例的控制面；多个匹配返回 `Ambiguous` |
-| `domain_is_kind` | 控制面分类辅助，硬中断入口不得调用 |
 | `intc_by_domain(domain)` | 解析 `rdrive` `Device<Intc>` 并核对 `Intc::domain()` |
-| `set_controller_irq_enabled` | 在控制器锁内核对域身份后通过 `Intc` 能力开关 IRQ |
-| `set_controller_irq_affinity` | 通过 `Intc::set_affinity` 迁移路由；后端不能自行编码目标时返回 `Unsupported` |
+| `set_controller_irq_enabled` | 在控制器锁内核对域身份与本地 IRQ 后通过 `Intc` 开关 IRQ |
+| `set_controller_irq_affinity` | 通过 `Intc::set_affinity` 写入硬件目标；后端不能编码目标时返回 `Unsupported` |
 | `validate_controller_irq` | 只读校验本地来源，不访问寄存器 |
+| `irq_line_state` / `irq_reachable_cpus` | 叶子先解析到父硬件线，再由架构后端读取目标/使能快照或只读可达集合 |
+| `resolve_irq_route` / `parent_irq_for_leaf` | 读写已发布路由；`bind_irq_route`/`unbind_irq_route` 仅 crate 内提供 |
 
-PreKernel 探测完成后封住静态根域注册，运行期 MSI/级联路由保留各自的发布机制，不另存一份启动域快照。硬中断只使用 claim 或预先发布的 CPU endpoint、向量携带的身份，不查询控制面表。级联路由仍使用它自己的 IRQ-save 锁。
+启动拓扑按“探测 → 校验域关系 → 架构准备并发布 CPU 端点 → 冻结启动路由 → 初始化本核 → 开放本地中断”执行；`topology::finalize_irq_topology()` 在架构完成 `finalize_boot_irq_topology()` 后冻结 `route.rs` 的启动路由，PLIC 只在主核 context 初始化成功后才发布冻结的 endpoint 表。PreKernel 探测完成后封住静态根域注册，运行期 MSI/级联子域仍可注册。硬中断只使用 claim、预发布的 CPU endpoint、向量携带身份和已发布路由，不查询控制面表或 `rdrive`；固定路由无锁二分查找，只有 `AArch64Gic`（GIC LPI）和 `X86Msi` 具备一对一运行时映射的域维护运行时表，读取使用域内 IRQ-save 锁。运行时路由移除先关闭条目、阻止新读者并排空在途分发，再更新正反向索引；硬中断不取得全局路由锁。
 
-控制面统一使用 `irq_framework::IrqAffinity`（`somehal`、`ax_plat`、`axplat-dyn` 有意重新导出同一类型），不再维护 `Fixed { cpu_id }` 之类的本地副本。`rdif-intc::Interface` 提供 `validate_irq`（纯本地范围校验，不写寄存器）和可选的 `set_affinity`；`Intc::validate_irq` / `set_enabled` / `set_affinity` 先核对 `IrqId::domain` 再交给驱动，因此普通控制调用不会因为同 owner 的另一能力而误操作其他控制器实例。目标编码依赖平台 CPU 身份表的后端（GIC CPU interface、x86 APIC、LoongArch 级联）保持架构 glue，驱动返回 `Unsupported`。
+控制面统一使用 `irq_framework::IrqAffinity`（硬件实际结果）与 `IrqPlacement`（注册/迁移策略）；`ax_plat::irq` 重新导出两者，`somehal::irq` 重新导出 `IrqAffinity`，`axplat-dyn` 只消费同一类型而不维护本地副本。`rdif-intc::Interface` 提供 `validate_irq`（纯本地范围校验，不写寄存器）、可选的 `set_affinity`、`line_state` 和 `reachable_cpus`；`Intc::validate_irq` / `set_enabled` / `set_affinity` / `line_state` / `reachable_cpus` 先核对 `IrqId::domain` 再交给驱动，因此普通控制调用不会因为同 owner 的另一能力而误操作其他控制器实例。`line_state`/`reachable_cpus` 必须只读且无法证明时返回 `Unsupported`；目标编码依赖平台 CPU 身份表的后端（GIC CPU interface、x86 APIC、LoongArch 级联）保持架构 glue，驱动返回 `Unsupported`。设备注册与迁移使用 IRQ Registry 的 `IrqPlacement` 和注册句柄，不能直接调用底层目标 setter。
 
 ### `PlatOp` 契约
 
@@ -172,39 +173,42 @@ pub trait PlatOp {
 
     fn irq_set_enable(irq: IrqId, enable: bool) -> Result<(), IrqError>;
     fn irq_set_affinity(_irq: IrqId, _aff: IrqAffinity) -> Result<(), IrqError> { Err(Unsupported) }
-    fn send_ipi(_irq: IrqId, _target: IpiTarget) { panic!(...) }
+    fn irq_line_state(_irq: IrqId) -> Result<IrqLineState, IrqError> { Err(Unsupported) }
+    fn irq_reachable_cpus(_irq: IrqId) -> Result<CpuMask, IrqError> { Err(Unsupported) }
+    fn send_ipi(_irq: IrqId, _target: IpiTarget) -> Result<(), IrqError> { ... }
     fn ipi_irq() -> IrqId;
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq>;
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId;
+    fn active_irq_is_guest_forwardable(_active: &Self::ActiveIrq) -> bool { false }
+    fn acknowledge_ipi(active: &mut Self::ActiveIrq);
     fn systick_irq() -> IrqId;
     fn resolve_irq_source(source: IrqSource) -> Result<IrqId, IrqError>;
-
     fn secondary_init();
-    fn secondary_init_intc(cpu_idx: usize);
-    fn secondary_init_systick();
-
-    fn send_ipi_to_cpu(cpu_id: usize) { ... }
+    fn finalize_boot_irq_topology(_cpu_idx: usize) -> Result<(), IrqError> { Ok(()) }
+    fn init_boot_irq_cpu(cpu_idx: usize, role: CpuBootRole) -> Result<(), IrqError>;
+    fn init_secondary_boot_irqs(cpu_idx: usize) -> Result<(), IrqError> { ... }
+    fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), IrqError> { ... }
 }
 ```
 
-`irq/mod.rs` 的外层 `ActiveIrq` 持有架构特定的 `Plat::ActiveIrq`；普通宿主路径结束时由该事务完成中断。
+`irq/mod.rs` 的外层 `ActiveIrq` 持有架构特定的 `Plat::ActiveIrq`、解析后的逻辑 IRQ 和路由读守卫；`begin_irq()` 解析物理→逻辑路由，普通宿主路径在 `Drop` 时由该事务保留的原控制器 claim 完成中断，逻辑路由不改变硬件归属，守卫随分发一并释放。RISC-V 的延迟完成通过不透明、不可复制的 `RiscvPlicClaim` 转移唯一所有权，完成使用原 claim 的端口与硬件 context，失败可保留原 claim 重试。
 
 ### 公共 IRQ free functions
 
-全部转发到 `Plat::*`：`irq_set_enable`、`irq_set_affinity`、`send_ipi`、`ipi_irq`、`systick_irq`、`begin_irq`、`resolve_irq_source`、`send_ipi_to_cpu`。架构扩展：`aarch64_gic_irq_id(_checked)`、`irq_setup_by_fdt`。
+平台操作转发到 `Plat::*`：`irq_set_enable`、`irq_set_affinity`、`irq_line_state`、`irq_reachable_cpus`、`send_ipi`、`ipi_irq`、`systick_irq`、`begin_irq`、`resolve_irq_source`、`send_ipi_to_cpu`。路由查询：`resolve_irq_route`、`parent_irq_for_leaf`。架构扩展：`aarch64_gic_irq_id(_checked)`、`irq_setup_by_fdt`。
 
 ## irq_routing.rs — 架构无关 IRQ 工具
 
 `platforms/somehal/src/irq_routing.rs` 是与运行 arch 解耦的辅助逻辑（用 `cfg(any(test, target_arch = ...))` 控制），便于单元测试：
 
 - **LoongArch**：`classify_cpu_irq`、`cpu_local_hwirq_is_runtime_irq`、`AcpiControllerRoutes`（记录 `AcpiGsiRoute` ↔ `IrqId`，供 `controller_input` 反向查找）。
-- **RISC-V**：`RISCV_S_*_CAUSE` 常量、`classify_riscv_trap`、`riscv_cpu_local_hwirq_is_runtime_irq`、`riscv_cpu_local_irq_from_raw`、`riscv_local_irq_raw`、`riscv_plic_hwirq_from_source`、`riscv_resolve_controller_line`。
+- **RISC-V**：`RISCV_S_*_CAUSE` 常量、`classify_riscv_trap`、`riscv_cpu_local_hwirq_is_runtime_irq`、`riscv_cpu_local_irq_from_raw`、`riscv_local_irq_raw`、`riscv_plic_hwirq_from_source`、`riscv_resolve_controller_line`，以及 `parse_interrupt_pairs`、`plan_plic_contexts`、`PlicContextPlan` 等 PLIC 拓扑校验工具。
 
-## plic_control.rs — RISC-V PLIC 控制事务
+## PLIC 驱动与 RISC-V 适配
 
-`PlicControl` 直接用已冻结的 `CpuEndpoints<PlicContextId>` 选目标，不复制 context 表，也不为每次操作分配。探测时验证 MMIO 映射能覆盖全部来源和目标 context；启用或切换亲和性时先验证请求，再写寄存器。没有可用 context 或指定了别的控制器的 CPU 就返回错误；禁用状态下改亲和性不启用硬件。
+PLIC 的可移植控制原语位于 `drivers/intc/riscv_plic`（`ax-riscv-plic`）：`Plic`/`PlicRegisters`/`PlicClaim` 保留无堆寄存器能力，`PlicContextId`、`SourceId`、`SourceCount` 和 `required_mapping_size` 校验实例容量。运行期每个 PLIC 实例只创建一个受控端口 `Plic<PlicRegisters, SupervisorIrqSave>`，由 `platforms/somehal/src/arch/riscv64/plic.rs` 的 `PlicRegisterPort` 持有并携带 MMIO 映射租约；控制事务与 claim/complete 共用同一端口和 gate 集合，运行期只通过这一受控端口访问，不创建绕开同步的并行写入口。`somehal` 只负责 FDT `interrupts-extended` 解析、域注册、CPU→context 翻译、冻结 endpoint 和 `rdif_intc::Interface` 适配。
 
-`PlicGates` 先锁来源，再在修改 enable word 时锁对应字，防止完成操作与亲和性切换交错或破坏同字相邻来源。`SourceGate::complete()` 使用原 claim 的 context；若该来源已被屏蔽，先把优先级设为 0，再临时使能、完成并恢复。测试用寄存器模型验证这些写入的可观察结果，真实投递与连续完成则由双 PLIC QEMU 用例验证。
+每个实例按 `riscv,ndev` 校验映射覆盖全部来源和绑定的硬件 context，保留固件声明的 context ordinal（跳过非 S-mode 条目不重排编号），从同一份计划生成按实例查 CPU→context 的表和按 CPU 查 `PlicEndpoint` 的表；构建时拒绝越界、重复和多个实例争用同一 CPU 槽位。只有主核 context 初始化成功后才发布冻结的 endpoint 表，有 PLIC 但主核没有 endpoint 时启动失败；只有存在 endpoint 的 CPU 才在响应阶段打开 `sie.SEXT`。驱动按 source gate → enable word gate 的顺序串行，并使用 IRQ-save 防本核重入；启用和迁移先校验目标再写寄存器，禁用状态下改亲和性只更新软件状态。完成始终使用原 claim 携带的硬件 context；若来源已在该 context 被屏蔽，先置优先级 0，再临时使能、complete、清除临时使能位并恢复优先级。平台适配层 `RiscvPlic::line_state` 返回已成功提交的目标和使能缓存，`reachable_cpus` 返回冻结 context 覆盖的逻辑 CPU。
 
 ## boot_console.rs — 控制台解析
 
@@ -224,24 +228,27 @@ pub trait PlatOp {
 
 - 子模块：`gic`（含 `v2` / `v3`）、`systick`。
 - **GIC 版本运行时识别**：`GIC_BACKEND: AtomicU8` 取值 `Backend::{None, V2, V3}`。首次 `init_cpu` 时通过 ICC 支持位自动检测。`gic::init_current_cpu` / `init_cpu(cpu_idx)` 分别处理 BSP 与 secondary。`module_driver!` 通过 `arm_gic_driver` crate 注册 GIC probe。
+- **目标与能力查询**：GICv2 从目标寄存器反查逻辑 CPU；GICv3 按 MPIDR affinity 反查，LPI 走 ITS `lpi_line_state`/`lpi_reachable_cpus`。无法唯一映射或硬件不支持时返回 `Unsupported`。
 - **systick**：注册 `arm,armv8-timer` FDT 驱动，捕获 IRQ 向量；从核上运行 `setup_systick_irq()`。
 - **`resolve_irq_source`**：`AcpiGsi(gsi)` 和 `AcpiGsiRoute(route)` 直接映射到 GIC hwirq（ARM 上没有 IOAPIC 间接层）。
 
 ### RISC-V (`arch/riscv64/mod.rs`)
 
-- 子模块：`plic`。
-- CPU-local IRQ（timer/IPI/external）通过 `irq_routing::riscv_*` 分类。
+- 子模块：`plic`、`aia`；外部中断后端在 PLIC 与 APLIC/IMSIC 之间二选一。
+- CPU-local IRQ（timer/IPI/external）通过 `irq_routing::riscv_*` 分类；`begin_irq` 接收 `scause.bits()`，外部中断先领取来源。
 - `ipi_irq() = IrqId::new(CPU_LOCAL_DOMAIN, HwIrq(S_SOFT_CAUSE))`。
 - `resolve_percpu` 校验是否为运行时 IRQ cause。
-- `send_ipi` 手动遍历 `AllExceptCurrent`。
+- `send_ipi` 向明确目标 `CpuId` 发送 SBI hart mask 请求，不包含远端虚拟处理器；目标映射来自启动 CPU 身份表。
+- `line_state`/`reachable_cpus` 对外部域通过所属 `Intc` 提供；PLIC 返回冻结 context 覆盖的 CPU，APLIC 按已发布目标表只读查询，CPU-local 域返回 `Unsupported`。
 
 ### LoongArch64 (`arch/loongarch64/mod.rs`)
 
-- 子模块：`eiointc`、`pch_pic`、`irq_common`。
+- 子模块：`eiointc`、`liointc`、`pch_pic`、`ipi_command`。
 - **IOCSR IPI**：`IOCSR_IPI_SEND = 0x1040`，写入值 `(cpu_id << 16) | vector`，可选阻塞位 `1 << 31`。
 - 中断号：`EIOINTC_IRQ = 3`、`IPI_IRQ = 12`。
-- `begin_irq` 流程：先 ACK timer/IPI，外部 IRQ 走 `eiointc::claim_irq`，再解析 PCH-PIC route，`Drop` 时 `eiointc::complete_irq`。
-- `ActiveIrq` 用 `enum Completion { None, EioIntc { irq } }` 表达完成动作。
+- `begin_irq` 流程：先分类 CPU-local timer/IPI 和外部级联；EIO 在 `claim()` 中确认锁存事件，LIO 来源的完成动作保留到 `Drop`；不再在 EIO 处理后再清除 pending。
+- `ActiveIrq` 用 `enum Completion { None, LioIntc { irq } }` 表达延迟完成动作，并保留 guest 可转发标记。
+- `line_state`/`reachable_cpus` 覆盖 PCH-PIC、EIOINTC、LIOINTC 外部域；当前实现把所有外部中断固定到物理核 0，经 CPU 身份映射得到唯一逻辑 CPU，无法证明时返回 `Unsupported`。
 - ACPI GSI 路由：先 `rdrive::probe::acpi::with_acpi(|s| s.routing().resolve_gsi(gsi))`，再按 `AcpiGsiController::PchPic` 分发。
 
 ### x86_64 (`arch/x86_64/mod.rs`)
@@ -250,6 +257,7 @@ pub trait PlatOp {
 - 通过 `module_driver!` 注册 ACPI IOAPIC 驱动，`AcpiId { hid: "ACPIIOAP", ... }`。
 - `struct X86IoApicIntc` 实现 `rdif_intc::Interface::{translate_acpi, supports_acpi_gsi, configure_acpi}`。
 - 维护 `routes: Vec<AcpiGsiRoute>`、`vector_routes: Vec<(usize, IrqId)>`、`destinations: Vec<(usize, u8)>`。
+- `line_state` 读取 redirection entry 的目标和屏蔽位，或在 MSI 提供者中读取已记录的父线路使能状态；`reachable_cpus` 仅返回可由 8 位 APIC 目标编码唯一表示的 CPU，x2APIC 超过范围或不可证明时返回 `Unsupported`。
 - 每个 IOAPIC 的 redirection 表初始化为全部 MASKED；`MASKED_IOAPIC_PLACEHOLDER_VECTOR = 0x21`。
 - 公开：`lapic_ipi_irq_id`、`lapic_timer_irq_id`、`local_vector_irq_id`、`validate_external_vector`、`SPURIOUS_VECTOR`，以及测试用 `APIC_IPI_VECTOR`、`APIC_TIMER_VECTOR`、`ioapic_gsi_irq_id`。
 

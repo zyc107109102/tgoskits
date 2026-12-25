@@ -254,6 +254,22 @@ impl PchPicController {
         Ok(())
     }
 
+    /// Reads whether the local input is unmasked in the PCH-PIC.
+    ///
+    /// The result is the authoritative local MASK bit and does not include
+    /// the parent EIOINTC cascade; platform glue owns that sequencing. The
+    /// query only reads the mask register and never changes hardware state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntcError::OutsideConfiguredRange`] when `input` is not
+    /// implemented by this controller.
+    pub fn is_enabled(&self, input: PchInput) -> Result<bool, IntcError> {
+        self.check_input(input)?;
+        let (register, bit) = pch_register_bit(input);
+        Ok(self.registers().mask[register].get() & bit == 0)
+    }
+
     /// Returns the EIOINTC vector assigned to a local input.
     pub fn external_vector_for_input(&self, input: PchInput) -> Result<EioVector, IntcError> {
         self.check_input(input)?;

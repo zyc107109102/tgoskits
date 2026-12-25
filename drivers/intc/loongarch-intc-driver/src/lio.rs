@@ -283,6 +283,16 @@ impl LioIntcController {
         }
     }
 
+    /// Reads whether `input` is published as enabled.
+    ///
+    /// LIOINTC has write-only enable and disable ports, so the atomic snapshot
+    /// updated around each hardware write is the authoritative enable state.
+    /// The query never writes registers.
+    pub fn is_enabled(&self, input: LioInput) -> bool {
+        let mask = 1u32 << input.raw();
+        self.enabled.load(Ordering::Acquire) & mask != 0
+    }
+
     fn initialize(&self) {
         let registers = self.registers();
         for (raw, route) in registers.route.iter().enumerate() {

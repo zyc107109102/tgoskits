@@ -45,7 +45,7 @@ PR #1775 曾实际暴露生产初始化与 split-route helper 各启动一个永
 
 - `last_irq_cpu == last_poll_cpu == owner_cpu` 对每个 group 恒成立。
 - 相同物理 `IrqId` 覆盖的所有 endpoint 只能注册到同一 CPU。
-- 网络注册路径中不存在 `IrqAffinity::Any`，IRQ 到 queue poll 的 remote wake/IPI 计数恒为零。
+- 网络注册路径均请求 `IrqPlacement::Fixed(owner_cpu)`，实际目标不为 `IrqAffinity::Any`，IRQ 到 queue poll 的 remote wake/IPI 计数恒为零。
 - 一个 group 的 IRQ 只激活该 group；空闲 group worker 不被周期唤醒。
 - burst 在 IRQ 关闭期间按预算合并处理，drain 与 `rearm_and_check()` 完成后才重开 IRQ。
 - 任一步初始化失败都不会发布部分网络 service，也不会留下已使能 IRQ、运行 worker 或失去所有权的 DMA buffer。
@@ -252,10 +252,11 @@ pub enum NetHardIrqResult {
 注册固定为：
 
 ```text
-execution  = NonReentrant
+execution   = NonReentrant
 auto_enable = No
-affinity   = Fixed(owner_cpu)
-share_mode = Shared only when all actions have identical fixed affinity
+placement   = IrqPlacement::Fixed(owner_cpu)
+result      = IrqAffinity::Fixed(owner_cpu)
+share_mode  = Shared only when all actions have identical fixed placement
 ```
 
 callback 首行在测试构建记录 `current_cpu`。如果与 registration lease 或 group 的 CPU 不同，callback 只 mask source 并将 domain 标为 failed，不能 remote-wake 正确 CPU 继续运行。
@@ -442,8 +443,8 @@ sequenceDiagram
     B->>D: allocate DMA pools and bounded rings
     B->>W: spawn queue/protocol workers
     W-->>B: affinity-ready(owner_cpu)
-    B->>I: register Fixed(owner_cpu), disabled
-    I-->>B: move-only leases with actual CPU
+    B->>I: register IrqPlacement::Fixed(owner_cpu), disabled
+    I-->>B: move-only leases with actual CPU / IrqAffinity::Fixed(owner_cpu)
     B->>I: enable registrations
     B->>W: run owner_startup on owner CPU
     W->>D: initial refill + rearm_and_check for present groups
@@ -615,7 +616,7 @@ Loom 或等价穷举模型覆盖：
 - 每个 group 记录 owner、last IRQ、last poll CPU。
 - shared `IrqId` 不同 CPU 注册失败；独立 MSI-X source 可分布。
 - worker pin、fixed route 或 shared action compatibility 失败时 builder 不发布 service。
-- source scan 确认网络注册无 `IrqAffinity::Any`、无 remote wake。
+- source scan 确认网络注册均使用 `IrqPlacement::Fixed(owner_cpu)`、实际目标无 `IrqAffinity::Any`、无 remote wake。
 - shared IRQ spurious、mask-before-poll、under-budget rearm、pending-after-rearm、独立子预算、submit error 归还 token、stop 后拒绝调度。
 
 ### 16.4 StarryOS Linux ABI

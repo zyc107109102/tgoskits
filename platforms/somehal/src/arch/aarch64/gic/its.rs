@@ -12,7 +12,7 @@ use core::{
 
 use arm_gic_driver::v3::{Affinity, GITS_TRANSLATER_OFFSET, Its, ItsCommand, ItsTableType};
 use ax_sync::{RawSpinLock, RawSpinLockUnpinnedGuard};
-use irq_framework::{HwIrq, IrqError, IrqId};
+use irq_framework::{CpuId, CpuMask, HwIrq, IrqAffinity, IrqError, IrqId, IrqLineState};
 use rdif_msi::{
     Interface, Msi, MsiAllocation, MsiDeviceId, MsiEventId, MsiMessage, MsiProviderId, MsiRequest,
     MsiVector, MsiVectorIndex,
@@ -113,6 +113,54 @@ pub(super) fn set_lpi_enabled(irq: IrqId, enabled: bool) -> Result<(), IrqError>
         .typed_mut::<GicItsProvider>()
         .ok_or(IrqError::Unsupported)?;
     provider.set_lpi_enabled_by_intid(irq.hwirq.0, enabled)
+}
+
+fn lpi_owner(irq: IrqId) -> Result<DeviceId, IrqError> {
+    lpi_owners()
+        .get(&irq.hwirq.0)
+        .copied()
+        .or_else(|| match PRIMARY_ITS.load(Ordering::Acquire) {
+            INVALID_DEVICE_ID => None,
+            raw => Some(DeviceId::from(raw)),
+        })
+        .ok_or(IrqError::Unsupported)
+}
+
+pub(super) fn lpi_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+    let owner = lpi_owner(irq)?;
+    let msi = rdrive::get::<Msi>(owner).map_err(|_| IrqError::Unsupported)?;
+    let mut msi = msi.try_lock().map_err(|_| IrqError::Busy)?;
+    let provider = msi
+        .typed_mut::<GicItsProvider>()
+        .ok_or(IrqError::Unsupported)?;
+    let route = *provider
+        .lpis
+        .get(&irq.hwirq.0)
+        .ok_or(IrqError::InvalidIrq)?;
+    let enabled = provider.is_lpi_enabled(irq.hwirq.0)?;
+    let cpu = usize::from(route.collection);
+    let affinity = IrqAffinity::Fixed(CpuId(cpu));
+    Ok(IrqLineState { affinity, enabled })
+}
+
+pub(super) fn lpi_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    let owner = lpi_owner(irq)?;
+    let msi = rdrive::get::<Msi>(owner).map_err(|_| IrqError::Unsupported)?;
+    let mut msi = msi.try_lock().map_err(|_| IrqError::Busy)?;
+    let provider = msi
+        .typed_mut::<GicItsProvider>()
+        .ok_or(IrqError::Unsupported)?;
+    if !provider.lpis.contains_key(&irq.hwirq.0) {
+        return Err(IrqError::InvalidIrq);
+    }
+    if provider.collection_targets.len() > u128::BITS as usize {
+        return Err(IrqError::Unsupported);
+    }
+    let mut mask = CpuMask::empty();
+    for cpu in 0..provider.collection_targets.len() {
+        mask.insert(CpuId(cpu));
+    }
+    Ok(mask)
 }
 
 pub(super) fn set_lpi_affinity(
@@ -348,6 +396,42 @@ impl GicItsProvider {
             .ok_or(IrqError::InvalidCpu)
     }
 
+    fn validate_route(&self, parent_irq: IrqId, leaf_irq: IrqId) -> Result<(), IrqError> {
+        let intid = parent_irq.hwirq.0;
+        if parent_irq.domain != self.gic_domain
+            || leaf_irq.domain != self.msix_domain
+            || intid < LPI_INTID_BASE
+            || intid - LPI_INTID_BASE >= LPI_COUNT as u32
+            || leaf_irq.hwirq.0 != intid - LPI_INTID_BASE
+        {
+            return Err(IrqError::InvalidIrq);
+        }
+        let route = self.lpis.get(&intid).ok_or(IrqError::InvalidIrq)?;
+        if route.leaf_irq != leaf_irq {
+            return Err(IrqError::InvalidIrq);
+        }
+        Ok(())
+    }
+
+    fn is_lpi_enabled(&self, intid: u32) -> Result<bool, IrqError> {
+        let offset = intid
+            .checked_sub(LPI_INTID_BASE)
+            .ok_or(IrqError::InvalidIrq)? as usize;
+        if offset >= LPI_PROPERTY_BYTES {
+            return Err(IrqError::InvalidIrq);
+        }
+        // SAFETY: offset is bounds-checked against the allocated property
+        // table, and the table is exclusively owned by this provider.
+        let value = unsafe {
+            self.property_table
+                .ptr()
+                .as_ptr()
+                .add(offset)
+                .read_volatile()
+        };
+        Ok(value & 1 != 0)
+    }
+
     fn set_property_enabled(&self, intid: u32, enabled: bool) -> Result<(), IrqError> {
         let offset = intid
             .checked_sub(LPI_INTID_BASE)
@@ -410,7 +494,8 @@ impl Interface for GicItsProvider {
             ))?;
             let parent_irq = IrqId::new(self.gic_domain, HwIrq(lpi));
             let leaf_irq = IrqId::new(self.msix_domain, HwIrq(lpi - LPI_INTID_BASE));
-            crate::irq::map_irq_route(parent_irq, leaf_irq)?;
+            // The LPI is still disabled and the PCI layer has not programmed
+            // its MSI-X table entry, so this is a proven masked bind boundary.
             self.lpis.insert(
                 lpi,
                 LpiRoute {
@@ -421,6 +506,13 @@ impl Interface for GicItsProvider {
                 },
             );
             lpi_owners().insert(lpi, self.owner);
+            if let Err(error) = crate::irq::bind_irq_route(parent_irq, leaf_irq, || {
+                self.validate_route(parent_irq, leaf_irq)
+            }) {
+                self.lpis.remove(&lpi);
+                lpi_owners().remove(&lpi);
+                return Err(error);
+            }
             vectors.push(MsiVector::with_parent(
                 MsiVectorIndex(index),
                 event,
@@ -463,7 +555,9 @@ impl Interface for GicItsProvider {
                 return Err(IrqError::InvalidIrq);
             }
             self.set_lpi_enabled_by_intid(intid, false)?;
-            crate::irq::unmap_irq_route(vector.parent_irq, vector.irq)?;
+            crate::irq::unbind_irq_route(vector.parent_irq, vector.irq, || {
+                self.validate_route(vector.parent_irq, vector.irq)
+            })?;
             self.lpis.remove(&intid);
             lpi_owners().remove(&intid);
         }

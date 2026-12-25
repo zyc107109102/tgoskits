@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_lazyinit::OnceLock;
+use irq_framework::{CpuMask, IrqLineState};
 use rdif_intc::{AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger};
 use rdrive::{
     module_driver,
@@ -176,15 +177,15 @@ impl PlatOp for Plat {
             };
         }
 
-        // MSI-X source masking is owned by the PCI endpoint table. The parent
-        // domain only validates that the allocated vector exists. The vector
-        // cache stores the complete IRQ identity, so a foreign domain cannot
-        // pass this check.
+        // MSI source masking is owned by the PCI endpoint table. The parent
+        // domain validates that the allocated vector exists and records the
+        // framework line gate; the vector cache stores the complete IRQ
+        // identity, so a foreign domain cannot pass this check.
         IOAPIC_CPU_IF
             .irq_for_vector(irq.hwirq.0 as usize)
             .filter(|registered| *registered == irq)
-            .map(|_| ())
-            .ok_or(IrqError::InvalidIrq)
+            .ok_or(IrqError::InvalidIrq)?;
+        msi::set_parent_enabled(irq, enable)
     }
 
     fn irq_set_affinity(irq: IrqId, affinity: crate::irq::IrqAffinity) -> Result<(), IrqError> {
@@ -213,6 +214,34 @@ impl PlatOp for Plat {
             Ok(())
         } else {
             Err(IrqError::NotFound)
+        }
+    }
+
+    fn irq_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+        if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if IOAPIC_INTC
+            .get()
+            .is_some_and(|(domain, _)| *domain == irq.domain)
+        {
+            ioapic_line_state(irq)
+        } else {
+            msi::irq_line_state(irq)
+        }
+    }
+
+    fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+        if irq.domain == X86_LAPIC_DOMAIN || irq.domain == CPU_LOCAL_IRQ_DOMAIN {
+            return Err(IrqError::Unsupported);
+        }
+        if IOAPIC_INTC
+            .get()
+            .is_some_and(|(domain, _)| *domain == irq.domain)
+        {
+            ioapic_reachable_cpus(irq)
+        } else {
+            msi::irq_reachable_cpus(irq)
         }
     }
 
@@ -464,6 +493,101 @@ fn set_ioapic_gsi_destination(
         applied |= ioapic.set_route_destination(route, dest);
     }
     Ok(applied)
+}
+
+fn ioapic_line_state(irq: IrqId) -> Result<IrqLineState, IrqError> {
+    // Resolve firmware routes before taking the device lock so one locked
+    // transaction observes the latest remembered routes and complete state.
+    let firmware_routes = firmware_gsi_routes(irq.hwirq.0);
+    let (ioapic_domain, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+    if *ioapic_domain != irq.domain {
+        return Err(IrqError::InvalidIrq);
+    }
+    let mut intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    intc.validate_irq(irq)?;
+    let ioapic = intc
+        .typed_mut::<IoApicIntc>()
+        .ok_or(IrqError::Unsupported)?;
+    let remembered = ioapic.remembered_routes(irq.hwirq.0);
+    let routes = if remembered.is_empty() {
+        firmware_routes
+    } else {
+        remembered
+    };
+    if routes.is_empty() {
+        return Err(IrqError::Unsupported);
+    }
+    let mut observed = None;
+    for route in &routes {
+        let state = ioapic.route_state(route)?;
+        let current = (state.destination, state.enabled);
+        if let Some(previous) = observed {
+            if previous != current {
+                return Err(IrqError::Unsupported);
+            }
+        } else {
+            observed = Some(current);
+        }
+    }
+    let (destination, enabled) = observed.ok_or(IrqError::Unsupported)?;
+    Ok(IrqLineState {
+        affinity: apic_affinity_from_destination(destination)?,
+        enabled,
+    })
+}
+
+fn ioapic_reachable_cpus(irq: IrqId) -> Result<CpuMask, IrqError> {
+    let (ioapic_domain, intc) = IOAPIC_INTC.get().ok_or(IrqError::Unsupported)?;
+    if *ioapic_domain != irq.domain {
+        return Err(IrqError::InvalidIrq);
+    }
+    let intc = intc.try_lock().map_err(|_| IrqError::Busy)?;
+    intc.validate_irq(irq)?;
+    drop(intc);
+    apic_reachable_cpus()
+}
+
+pub(super) fn apic_affinity_from_destination(
+    destination: u8,
+) -> Result<crate::irq::IrqAffinity, IrqError> {
+    for cpu in 0..someboot::smp::cpu_count() {
+        if let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu)
+            && u8::try_from(apic_id).ok() == Some(destination)
+        {
+            return Ok(crate::irq::IrqAffinity::Fixed(crate::irq::CpuId(cpu)));
+        }
+    }
+    if destination == 0 {
+        // No CPU owns APIC id 0. Only this raw reset/default destination is
+        // left; x86 set_affinity(Any) writes destination 0, so restoring Any
+        // reproduces the exact hardware value instead of aliasing CPU 0.
+        return Ok(crate::irq::IrqAffinity::Any);
+    }
+    Err(IrqError::Unsupported)
+}
+
+pub(super) fn apic_reachable_cpus() -> Result<CpuMask, IrqError> {
+    let cpu_count = someboot::smp::cpu_count();
+    if cpu_count == 0 {
+        return Err(IrqError::Unsupported);
+    }
+    let mut mask = CpuMask::empty();
+    for cpu in 0..cpu_count {
+        let Some(apic_id) = someboot::smp::cpu_idx_to_id(cpu) else {
+            continue;
+        };
+        if u8::try_from(apic_id).is_err() {
+            continue;
+        }
+        if cpu >= u128::BITS as usize {
+            return Err(IrqError::Unsupported);
+        }
+        mask.insert(crate::irq::CpuId(cpu));
+    }
+    if mask.is_empty() {
+        return Err(IrqError::Unsupported);
+    }
+    Ok(mask)
 }
 
 fn ioapic_irq_for_vector(vector: usize) -> Option<IrqId> {

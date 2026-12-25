@@ -7,7 +7,7 @@ use core::{
 use aarch64_cpu::{asm::barrier, registers::ID_AA64PFR0_EL1};
 use arm_gic_driver::{checked_intid, v3::*};
 use ax_lazyinit::OnceLock;
-use irq_framework::IrqId;
+use irq_framework::{CpuId, CpuMask, IrqId, IrqLineState};
 use rdrive::{module_driver, probe::OnProbeError, register::ProbeFdt};
 
 use crate::{
@@ -204,6 +204,68 @@ pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::I
         },
         || crate::irq::IrqError::Unsupported,
     )
+}
+
+pub fn irq_line_state(irq: IrqId) -> Result<IrqLineState, crate::irq::IrqError> {
+    if irq.hwirq.0 < 32 {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    if irq.hwirq.0 >= super::its::LPI_INTID_BASE {
+        return super::its::lpi_line_state(irq);
+    }
+    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+        let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        let enabled = gic.is_irq_enable(intid);
+        let affinity = affinity_from_hardware(gic.get_target_cpu(intid))?;
+        Ok::<IrqLineState, crate::irq::IrqError>(IrqLineState { affinity, enabled })
+    })?
+}
+
+pub fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, crate::irq::IrqError> {
+    if irq.hwirq.0 < 32 {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    if irq.hwirq.0 >= super::its::LPI_INTID_BASE {
+        return super::its::lpi_reachable_cpus(irq);
+    }
+    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+        checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        Ok::<(), crate::irq::IrqError>(())
+    })??;
+    let cpu_count = someboot::smp::cpu_count();
+    if cpu_count == 0 || cpu_count > u128::BITS as usize {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    let mut mask = CpuMask::empty();
+    for cpu in 0..cpu_count {
+        let hardware_id = super::hardware_cpu_id(cpu)?;
+        let affinity = Affinity::from_mpidr(hardware_id as u64);
+        for previous in 0..cpu {
+            let previous_id = super::hardware_cpu_id(previous)?;
+            if Affinity::from_mpidr(previous_id as u64) == affinity {
+                return Err(crate::irq::IrqError::Unsupported);
+            }
+        }
+        mask.insert(CpuId(cpu));
+    }
+    Ok(mask)
+}
+
+fn affinity_from_hardware(
+    target: Option<Affinity>,
+) -> Result<crate::irq::IrqAffinity, crate::irq::IrqError> {
+    let Some(target) = target else {
+        return Ok(crate::irq::IrqAffinity::Any);
+    };
+    for cpu in 0..someboot::smp::cpu_count() {
+        let Ok(hardware_id) = super::hardware_cpu_id(cpu) else {
+            continue;
+        };
+        if Affinity::from_mpidr(hardware_id as u64) == target {
+            return Ok(crate::irq::IrqAffinity::Fixed(CpuId(cpu)));
+        }
+    }
+    Err(crate::irq::IrqError::Unsupported)
 }
 
 pub fn irq_set_affinity(

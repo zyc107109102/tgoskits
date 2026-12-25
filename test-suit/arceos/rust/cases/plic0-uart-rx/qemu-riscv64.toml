@@ -17,3 +17,21 @@ fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
 
 [[shell_check_steps]]
 success_regex = ["ARCEOS_RISCV_PLIC0_UART_PASSED"]
+
+[[serial_input_steps]]
+ready_regex = ".*PLIC0_SERIAL_RX_READY\\s*"
+send = "Z"
+raw = true
+timeout = 30
+
+[[serial_input_steps]]
+ready_regex = ".*PLIC0_SERIAL_RX_READY_2\\s*"
+send = "Y"
+raw = true
+timeout = 30
+
+[[serial_input_steps]]
+ready_regex = ".*PLIC0_SERIAL_RX_READY_3\\s*"
+send = "X"
+raw = true
+timeout = 30

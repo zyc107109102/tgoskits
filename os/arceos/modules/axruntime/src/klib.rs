@@ -104,7 +104,7 @@ fn map_irq_error(err: IrqError) -> KlibError {
         IrqError::Busy | IrqError::InIrqContext => KlibError::ResourceBusy,
         IrqError::NoMemory => KlibError::NoMemory,
         IrqError::NotFound => KlibError::NotFound,
-        IrqError::Controller => KlibError::Io,
+        IrqError::Controller | IrqError::StateUnknown | IrqError::Recovery { .. } => KlibError::Io,
     }
 }
 
@@ -241,13 +241,6 @@ impl_trait! {
 
         fn time_try_init_epoch_offset(epoch_time_nanos: u64) -> bool {
             ax_hal::time::try_init_epoch_offset(epoch_time_nanos)
-        }
-
-        /// Enable or disable the specified IRQ line.
-        ///
-        /// This forwards to `ax_hal::irq::set_enable`.
-        fn irq_set_enable(_irq: IrqId, _enabled: bool) -> KlibResult {
-            ax_hal::irq::set_enable(_irq, _enabled).map_err(map_irq_error)
         }
 
         fn irq_request_shared(

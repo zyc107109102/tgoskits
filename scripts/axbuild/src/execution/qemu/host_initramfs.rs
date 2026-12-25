@@ -1,4 +1,9 @@
-use std::{fs, io::Write, path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::{Component, Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::{Context, ensure};
 use ostool::BootPayloadConfig;
@@ -7,13 +12,34 @@ use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use super::QemuConfig;
-use crate::image::{InitramfsBuilder, InitramfsCompression};
+use crate::image::{InitramfsBuilder, InitramfsCompression, busybox};
 
 #[derive(Deserialize)]
 struct HostInitramfsFixture {
     source: Option<String>,
     #[serde(default)]
     init_source: Option<String>,
+    #[serde(default)]
+    busybox: Option<BusyBoxInitramfsFixture>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BusyBoxInitramfsFixture {
+    /// Executable init script relative to the host-initramfs manifest directory.
+    init: String,
+    /// BusyBox applet names linked under `/bin`.
+    applets: Vec<String>,
+}
+
+fn read_host_initramfs_fixture(case_dir: &Path) -> anyhow::Result<Option<HostInitramfsFixture>> {
+    let manifest = case_dir.join("host-initramfs.toml");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    toml::from_str(&fs::read_to_string(&manifest)?)
+        .with_context(|| format!("failed to parse {}", manifest.display()))
+        .map(Some)
 }
 
 /// Builds a test archive before its boot payload is handed to a runner.
@@ -29,11 +55,9 @@ pub(crate) fn prepare_host_initramfs_payload(
     boot: &mut BootPayloadConfig,
 ) -> anyhow::Result<bool> {
     let manifest = case_dir.join("host-initramfs.toml");
-    if !manifest.is_file() {
+    let Some(fixture) = read_host_initramfs_fixture(case_dir)? else {
         return Ok(false);
-    }
-    let fixture: HostInitramfsFixture = toml::from_str(&fs::read_to_string(&manifest)?)
-        .with_context(|| format!("failed to parse {}", manifest.display()))?;
+    };
     let Some(source_path) = &fixture.source else {
         ensure!(
             fixture.init_source.is_none(),
@@ -112,6 +136,173 @@ pub(crate) fn prepare_host_initramfs(
     qemu: &mut QemuConfig,
 ) -> anyhow::Result<bool> {
     prepare_host_initramfs_payload(workspace_root, target_dir, case_dir, arch, &mut qemu.boot)
+}
+
+/// Temporary board initramfs files that stay alive for one board boot.
+#[derive(Debug)]
+pub(crate) struct PreparedBoardInitramfs {
+    _symbol_archive: Option<NamedTempFile>,
+    _base_archive: Option<NamedTempFile>,
+    _base_directory: Option<tempfile::TempDir>,
+}
+
+fn resolve_case_file(case_dir: &Path, relative: &str, field: &str) -> anyhow::Result<PathBuf> {
+    let relative = Path::new(relative);
+    ensure!(
+        !relative.as_os_str().is_empty() && !relative.is_absolute(),
+        "{field} must be a non-empty relative path"
+    );
+    ensure!(
+        relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_))),
+        "{field} must be a normalized relative path"
+    );
+    let canonical_case = case_dir.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve board case directory {}",
+            case_dir.display()
+        )
+    })?;
+    let path = canonical_case.join(relative);
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to resolve {field} {}", path.display()))?;
+    ensure!(
+        canonical.starts_with(&canonical_case),
+        "{field} escapes board case directory {}",
+        case_dir.display()
+    );
+    ensure!(
+        canonical.is_file(),
+        "{field} is not a regular file: {}",
+        canonical.display()
+    );
+    Ok(canonical)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoardBusyboxInput {
+    pub(crate) init: Vec<u8>,
+    pub(crate) applets: Vec<String>,
+}
+
+/// Loads the case-local BusyBox initramfs inputs once for preparation and batching.
+pub(crate) fn load_board_busybox_input(
+    case_dir: &Path,
+) -> anyhow::Result<Option<BoardBusyboxInput>> {
+    let Some(fixture) = read_host_initramfs_fixture(case_dir)? else {
+        return Ok(None);
+    };
+    let Some(busybox) = fixture.busybox else {
+        return Ok(None);
+    };
+    ensure!(
+        !busybox.applets.is_empty(),
+        "busybox.applets must not be empty"
+    );
+    let init_path = resolve_case_file(case_dir, &busybox.init, "busybox.init")?;
+    let init = fs::read(&init_path)
+        .with_context(|| format!("failed to read init script {}", init_path.display()))?;
+    Ok(Some(BoardBusyboxInput {
+        init,
+        applets: busybox.applets,
+    }))
+}
+
+fn prepare_busybox_board_initramfs(
+    target_dir: &Path,
+    arch: &str,
+    input: &BoardBusyboxInput,
+    rootfs: &Path,
+    map: &Path,
+    boot: &mut BootPayloadConfig,
+) -> anyhow::Result<PreparedBoardInitramfs> {
+    ensure!(
+        boot.initramfs.is_none(),
+        "board configuration must not set initramfs alongside a BusyBox host-initramfs manifest"
+    );
+    ensure!(
+        !input.applets.is_empty(),
+        "busybox.applets must not be empty"
+    );
+    ensure!(
+        rootfs.is_file(),
+        "shared BusyBox base rootfs is missing: {}; run `cargo xtask starry rootfs --arch {arch}` \
+         first",
+        rootfs.display()
+    );
+    let parent = target_dir.join("axbuild");
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let directory = tempfile::Builder::new()
+        .prefix("board-initramfs-")
+        .tempdir_in(&parent)
+        .context("failed to create temporary board initramfs directory")?;
+    let applets = input.applets.iter().map(String::as_str).collect::<Vec<_>>();
+    let base_archive =
+        busybox::prepare_temporary(rootfs, directory.path(), arch, &input.init, &applets)
+            .with_context(|| {
+                format!(
+                    "failed to build BusyBox initramfs from shared rootfs {}",
+                    rootfs.display()
+                )
+            })?;
+    let symbol_archive = prepare_initramfs_with_symbols(Some(base_archive.path()), map)?;
+    boot.initramfs = Some(
+        symbol_archive
+            .as_ref()
+            .unwrap_or(&base_archive)
+            .path()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    Ok(PreparedBoardInitramfs {
+        _symbol_archive: symbol_archive,
+        _base_archive: Some(base_archive),
+        _base_directory: Some(directory),
+    })
+}
+
+/// Prepares the per-boot board initramfs without touching configured assets.
+///
+/// Loaded `[busybox]` inputs build a temporary BusyBox archive from the shared
+/// managed rootfs, then add a temporary kernel symbol archive for the prepared
+/// ELF. Configurations without that input keep their existing initramfs path
+/// and receive the same temporary symbol copy.
+pub(crate) fn prepare_board_initramfs(
+    workspace_root: &Path,
+    target_dir: &Path,
+    arch: &str,
+    map: &Path,
+    busybox: Option<&BoardBusyboxInput>,
+    boot: &mut BootPayloadConfig,
+) -> anyhow::Result<Option<PreparedBoardInitramfs>> {
+    if let Some(busybox) = busybox {
+        let rootfs = crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
+        return prepare_busybox_board_initramfs(
+            target_dir,
+            arch,
+            busybox,
+            rootfs.as_path(),
+            map,
+            boot,
+        )
+        .map(Some);
+    }
+    let symbol_archive =
+        prepare_initramfs_with_symbols(boot.initramfs.as_deref().map(Path::new), map)?;
+    if let Some(archive) = &symbol_archive {
+        boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
+    }
+    if symbol_archive.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(PreparedBoardInitramfs {
+        _symbol_archive: symbol_archive,
+        _base_archive: None,
+        _base_directory: None,
+    }))
 }
 
 /// Prepares an initramfs with the symbol maps generated for the final target ELF.
@@ -251,6 +442,9 @@ pub(crate) fn host_initramfs_without_rootfs_drive(qemu: &QemuConfig) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::io::Read as _;
+
     use tempfile::tempdir;
 
     use super::*;
@@ -274,6 +468,202 @@ mod tests {
             .unwrap();
         assert_eq!(map_offset % 4, 0);
         assert_eq!(&bytes["gzip-member".len()..map_offset], b"\0");
+    }
+
+    #[test]
+    fn concurrent_symbol_archives_are_independent_and_removed() {
+        let root = tempdir().unwrap();
+        let initramfs = root.path().join("host.cpio");
+        fs::write(&initramfs, b"base").unwrap();
+        let map = root.path().join("kernel.axbt");
+        fs::write(&map, b"AXBT").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let archives = std::thread::scope(|scope| {
+            let handles = (0..2)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        prepare_initramfs_with_symbols(Some(&initramfs), &map)
+                            .unwrap()
+                            .unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let paths = archives
+            .iter()
+            .map(|archive| archive.path().to_path_buf())
+            .collect::<Vec<_>>();
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(fs::read(&initramfs).unwrap(), b"base");
+        drop(archives);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[cfg(unix)]
+    fn create_rootfs_image(image: &Path, seed: &Path) {
+        let file = fs::File::create(image).unwrap();
+        file.set_len(16 * 1024 * 1024).unwrap();
+        let status = Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-d"])
+            .arg(seed)
+            .arg(image)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfs.ext4 failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_busybox_initramfs_uses_temporary_copy_and_preserves_inputs() {
+        let root = tempdir().unwrap();
+        let case_dir = root.path().join("case");
+        fs::create_dir_all(&case_dir).unwrap();
+        let init = b"#!/bin/busybox sh\necho BOARD_TEST_INIT\n";
+        fs::write(case_dir.join("init"), init).unwrap();
+        fs::write(
+            case_dir.join("host-initramfs.toml"),
+            "[busybox]\ninit = \"init\"\napplets = [\"sh\", \"echo\"]\n",
+        )
+        .unwrap();
+        let input = load_board_busybox_input(&case_dir).unwrap().unwrap();
+        assert_eq!(input.init, init);
+        assert_eq!(input.applets.join(","), "sh,echo");
+
+        let seed = root.path().join("rootfs-seed");
+        fs::create_dir_all(seed.join("bin")).unwrap();
+        fs::create_dir_all(seed.join("lib")).unwrap();
+        fs::write(seed.join("bin/busybox"), b"busybox-binary").unwrap();
+        fs::write(seed.join("lib/ld-musl-riscv64.so.1"), b"musl-loader").unwrap();
+        let rootfs = root.path().join("shared-rootfs.img");
+        create_rootfs_image(&rootfs, &seed);
+        let rootfs_before = fs::read(&rootfs).unwrap();
+
+        let target_dir = root.path().join("target");
+        let map = target_dir.join("axbuild/artifacts/kernel.axbt");
+        fs::create_dir_all(map.parent().unwrap()).unwrap();
+        fs::write(&map, b"AXBT").unwrap();
+
+        let mut boot = BootPayloadConfig::default();
+        let guard = prepare_busybox_board_initramfs(
+            &target_dir,
+            "riscv64",
+            &input,
+            &rootfs,
+            &map,
+            &mut boot,
+        )
+        .unwrap();
+        let base_path = guard._base_archive.as_ref().unwrap().path().to_path_buf();
+        let final_path = PathBuf::from(boot.initramfs.as_ref().unwrap());
+        assert_ne!(base_path, final_path);
+        assert!(base_path.starts_with(target_dir.join("axbuild")));
+        assert!(final_path.starts_with(target_dir.join("axbuild")));
+        assert!(base_path.is_file());
+        assert!(final_path.is_file());
+
+        let base = fs::read(&base_path).unwrap();
+        let mut unpacked = Vec::new();
+        flate2::read::GzDecoder::new(base.as_slice())
+            .read_to_end(&mut unpacked)
+            .unwrap();
+        assert!(unpacked.windows(init.len()).any(|window| window == init));
+        assert!(
+            unpacked
+                .windows(b"bin/sh".len())
+                .any(|window| window == b"bin/sh")
+        );
+        assert!(
+            unpacked
+                .windows(b"bin/busybox".len())
+                .any(|window| window == b"bin/busybox")
+        );
+
+        let final_bytes = fs::read(&final_path).unwrap();
+        assert!(final_bytes.starts_with(&base));
+        assert!(
+            final_bytes
+                .windows(b"symbols/kernel.axbt".len())
+                .any(|window| window == b"symbols/kernel.axbt")
+        );
+        assert_eq!(fs::read(&rootfs).unwrap(), rootfs_before);
+        assert_eq!(fs::read(case_dir.join("init")).unwrap(), init);
+
+        drop(guard);
+        assert!(!base_path.exists());
+        assert!(!final_path.exists());
+        let leftovers = fs::read_dir(target_dir.join("axbuild"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("board-initramfs-")
+            })
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_busybox_initramfs_rejects_invalid_init_and_cleans_failures() {
+        let root = tempdir().unwrap();
+        let case_dir = root.path().join("case");
+        fs::create_dir_all(&case_dir).unwrap();
+        fs::write(case_dir.join("init"), b"init").unwrap();
+        fs::write(
+            case_dir.join("host-initramfs.toml"),
+            "[busybox]\ninit = \"../escape\"\napplets = [\"sh\"]\n",
+        )
+        .unwrap();
+        let error = load_board_busybox_input(&case_dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("normalized relative path"),
+            "{error:#}"
+        );
+
+        let target_dir = root.path().join("target");
+        let map = target_dir.join("axbuild/artifacts/kernel.axbt");
+        fs::create_dir_all(map.parent().unwrap()).unwrap();
+        let mut boot = BootPayloadConfig::default();
+
+        let seed = root.path().join("empty-rootfs-seed");
+        fs::create_dir_all(seed.join("bin")).unwrap();
+        fs::write(seed.join("bin/unused"), b"unused").unwrap();
+        let rootfs = root.path().join("empty-rootfs.img");
+        create_rootfs_image(&rootfs, &seed);
+        let input = BoardBusyboxInput {
+            init: b"init".to_vec(),
+            applets: vec!["sh".into()],
+        };
+        let error = prepare_busybox_board_initramfs(
+            &target_dir,
+            "riscv64",
+            &input,
+            &rootfs,
+            &map,
+            &mut boot,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("/bin/busybox"), "{error:#}");
+        assert!(boot.initramfs.is_none());
+        let leftovers = fs::read_dir(target_dir.join("axbuild"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("board-initramfs-")
+            })
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        assert_eq!(fs::read(&rootfs).unwrap().len(), 16 * 1024 * 1024);
     }
 }
 

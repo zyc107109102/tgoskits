@@ -56,6 +56,18 @@ impl VplicState {
         self.update_pending_irq(irq_id, false)
     }
 
+    /// Clears one source's pending, active, and asserted-level input state.
+    ///
+    /// The source's guest-programmed enable, priority, and threshold state and
+    /// every other source remain untouched.
+    fn reset_source(&mut self, irq_id: usize) -> VplicResult {
+        self.validate_assigned_irq(irq_id)?;
+        self.pending_irqs.set(irq_id, false);
+        self.active_irqs.set(irq_id, false);
+        self.line_asserted_irqs.set(irq_id, false);
+        Ok(())
+    }
+
     /// Updates one level-triggered device input.
     ///
     /// Returns `true` when a low-to-high transition needs initial delivery.
@@ -193,6 +205,16 @@ impl VPlicGlobal {
     /// Clears one pending interrupt source through one owner transaction.
     pub fn clear_pending(&self, irq_id: usize) -> VplicResult {
         self.with_state_mut(|state| state.clear_pending(irq_id))
+    }
+
+    /// Resets one source's runtime input state through one owner transaction.
+    ///
+    /// Clears pending, active, and asserted-level state for `irq_id` without
+    /// changing guest-programmed priorities, enables, thresholds, source
+    /// assignments, or any other source. Deliverable state for every context
+    /// is re-evaluated at the end of the same transaction.
+    pub fn reset_source(&self, irq_id: usize) -> VplicResult {
+        self.with_state_mut(|state| state.reset_source(irq_id))
     }
 
     /// Updates one level-triggered input without splitting line and pending

@@ -1,7 +1,7 @@
 //! Arm Generic Interrupt Controller management for AArch64.
 
 use arm_gic_driver::fdt_parse_irq_config;
-use irq_framework::{IrqDomainId, IrqId};
+use irq_framework::{CpuMask, IrqDomainId, IrqId, IrqLineState};
 use rdif_intc::{Intc, Interface};
 
 mod its;
@@ -156,6 +156,36 @@ pub fn irq_set_affinity(
                 v3::irq_set_affinity(irq, affinity)
             } else {
                 v2::irq_set_affinity(irq, affinity)
+            }
+        }
+    }
+}
+
+/// Reads the target and enable state of `irq` in the active GIC backend.
+pub fn irq_line_state(irq: IrqId) -> Result<IrqLineState, crate::irq::IrqError> {
+    match backend() {
+        GicBackend::V2 => v2::irq_line_state(irq),
+        GicBackend::V3 => v3::irq_line_state(irq),
+        GicBackend::None => {
+            if v3::is_support_icc() {
+                v3::irq_line_state(irq)
+            } else {
+                v2::irq_line_state(irq)
+            }
+        }
+    }
+}
+
+/// Returns the logical CPUs the active GIC backend can route `irq` to.
+pub fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, crate::irq::IrqError> {
+    match backend() {
+        GicBackend::V2 => v2::irq_reachable_cpus(irq),
+        GicBackend::V3 => v3::irq_reachable_cpus(irq),
+        GicBackend::None => {
+            if v3::is_support_icc() {
+                v3::irq_reachable_cpus(irq)
+            } else {
+                v2::irq_reachable_cpus(irq)
             }
         }
     }

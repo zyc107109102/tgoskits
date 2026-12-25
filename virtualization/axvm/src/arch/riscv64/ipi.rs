@@ -99,46 +99,7 @@ pub(crate) enum IpiTargetError {
 mod tests {
     use std::vec::Vec;
 
-    use ax_plat::irq::{
-        IrqError, IrqId, RiscvHvIrqIf,
-        riscv64_hv::{HostPlicBinding, RiscvPlicClaimCompletionError, RiscvPlicClaimToken},
-    };
-
     use super::*;
-
-    /// Keeps target userspace tests independent from a live dynamic platform.
-    struct TestRiscvHvIrqIf;
-
-    #[ax_plat::impl_plat_interface]
-    impl RiscvHvIrqIf for TestRiscvHvIrqIf {
-        fn resolve_guest_plic_source(_source: u32) -> Result<IrqId, IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn register_guest_plic_irq(_irq: IrqId) -> Result<HostPlicBinding, IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn activate_guest_plic_irq(
-            _binding: HostPlicBinding,
-            _target_cpu: usize,
-        ) -> Result<(), IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn deactivate_guest_plic_irq(_binding: HostPlicBinding) -> Result<(), IrqError> {
-            Err(IrqError::Unsupported)
-        }
-
-        fn complete_guest_plic_claim(
-            token: RiscvPlicClaimToken,
-        ) -> Result<(), RiscvPlicClaimCompletionError> {
-            Err(RiscvPlicClaimCompletionError::new(
-                token,
-                IrqError::Unsupported,
-            ))
-        }
-    }
 
     fn interrupt() -> PendingVcpuInterrupt {
         PendingVcpuInterrupt {

@@ -151,34 +151,39 @@ pub(crate) fn visit_boot_mappings<E: From<NoMapError>>(
             },
         )
     };
+    let page = crate::consts::PAGE_SIZE;
     for region in map.iter() {
-        let size = region
-            .size_in_bytes
-            .checked_next_multiple_of(page_size())
-            .ok_or(NoMapError::InvalidRange)?;
-        if size == 0 {
-            continue;
-        }
-        let name = region.memory_type;
         if region.mapping == crate::mem::MemoryMapping::NoMap {
             continue;
         }
+        let raw_end = region
+            .physical_start
+            .checked_add(region.size_in_bytes)
+            .ok_or(crate::mem::NoMapError::InvalidRange)?;
+        if region.physical_start == raw_end {
+            continue;
+        }
+        // Firmware RAM may begin or end inside a page while forbidden pages
+        // are already rounded outward. Keep the real RAM outer boundary
+        // inward so the mapping never consumes bytes outside that span.
+        let start = region
+            .physical_start
+            .checked_next_multiple_of(page)
+            .ok_or(crate::mem::NoMapError::InvalidRange)?;
+        let end = raw_end & !(page - 1);
+        if start >= end {
+            continue;
+        }
+        let name = region.memory_type;
         let mut pte = PteConfig {
             read: true,
             global: true,
             ..Default::default()
         };
         crate::mem::mmu::apply_mapping_policy(&mut pte, region.mapping)?;
-
-        let end = region
-            .physical_start
-            .checked_add(size)
-            .ok_or(crate::mem::NoMapError::InvalidRange)?;
-        for_each_boot_alias(
-            excluded,
-            region.physical_start..end,
-            |vaddr, paddr, size| request(name, vaddr, paddr, size, pte, true),
-        )?;
+        for_each_boot_alias(excluded, start..end, |vaddr, paddr, size| {
+            request(name, vaddr, paddr, size, pte, true)
+        })?;
     }
 
     let pte = PteConfig {
@@ -402,6 +407,47 @@ mod tests {
         assert_eq!(tables.start, LIMIT - PAGE);
         assert!(tables.end > LIMIT);
         assert_eq!(select(LIMIT - PAGE, 1).unwrap().start, LIMIT);
+    }
+
+    #[test]
+    fn unaligned_ram_maps_only_complete_inside_pages() {
+        use crate::mem::{BootMapView, mmu::MappingInputs};
+
+        let map = [MemoryDescriptor::new_with_range(
+            0x8000_0100..0x8800_0f00,
+            crate::mem::MemoryType::Free,
+        )];
+        let excluded = NoMapRegions::default();
+        let inputs = MappingInputs {
+            excluded: &excluded,
+            kernel: 0x8020_0000..0x8040_0000,
+            kernel_va: 0xffff_ffff_8000_0000,
+        };
+        let mut spans = alloc::vec::Vec::new();
+        visit_boot_mappings(
+            BootMapView::new(&map),
+            &inputs,
+            |_, config| -> Result<(), NoMapError> {
+                if config.vaddr.as_usize() != inputs.kernel_va {
+                    spans.push((
+                        config.paddr.as_usize(),
+                        config.vaddr.as_usize(),
+                        config.size,
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let start = 0x8000_1000;
+        let size = 0x8800_0000 - start;
+        assert_eq!(
+            spans.as_slice(),
+            &[
+                (start, start, size),
+                (start, PHYS_VIRT_OFFSET + start, size),
+            ]
+        );
     }
 
     #[test]

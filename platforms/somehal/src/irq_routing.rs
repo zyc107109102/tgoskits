@@ -87,16 +87,19 @@ pub(super) enum CascadeTransitionError<E> {
 #[cfg(any(test, target_arch = "loongarch64"))]
 pub(super) fn apply_parent_first_transition<E>(
     enabled: bool,
-    mut set_parent: impl FnMut(bool) -> Result<(), E>,
+    mut set_parent: impl FnMut(bool) -> Result<bool, E>,
     set_local: impl FnOnce(bool) -> Result<(), E>,
 ) -> Result<(), CascadeTransitionError<E>> {
-    set_parent(enabled).map_err(CascadeTransitionError::Parent)?;
+    let previous = set_parent(enabled).map_err(CascadeTransitionError::Parent)?;
     let local = match set_local(enabled) {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    match set_parent(!enabled) {
-        Ok(()) => Err(CascadeTransitionError::Local(local)),
+    if previous == enabled {
+        return Err(CascadeTransitionError::Local(local));
+    }
+    match set_parent(previous) {
+        Ok(_) => Err(CascadeTransitionError::Local(local)),
         Err(rollback) => Err(CascadeTransitionError::Rollback { local, rollback }),
     }
 }
@@ -234,20 +237,21 @@ pub(crate) fn riscv_source_from_plic_hwirq(
 #[cfg(any(test, target_arch = "riscv64"))]
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
-    is_external_domain: impl FnOnce() -> bool,
-) -> Result<(), IrqError> {
-    match source {
-        IrqSource::ControllerLine { domain, hwirq } if domain == CPU_LOCAL_IRQ_DOMAIN => {
-            if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
-                Ok(())
-            } else {
-                Err(IrqError::InvalidIrq)
-            }
-        }
-        IrqSource::ControllerLine { .. } if is_external_domain() => Ok(()),
-        IrqSource::ControllerLine { .. } => Err(IrqError::InvalidIrq),
-        IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => Err(IrqError::Unsupported),
+    validate_external: impl FnOnce(IrqId) -> Result<(), IrqError>,
+) -> Result<IrqId, IrqError> {
+    let IrqSource::ControllerLine { domain, hwirq } = source else {
+        return Err(IrqError::Unsupported);
+    };
+    if domain == CPU_LOCAL_IRQ_DOMAIN {
+        return if riscv_cpu_local_hwirq_is_runtime_irq(hwirq) {
+            Ok(IrqId::new(domain, hwirq))
+        } else {
+            Err(IrqError::InvalidIrq)
+        };
     }
+    let irq = IrqId::new(domain, hwirq);
+    validate_external(irq)?;
+    Ok(irq)
 }
 
 /// RISC-V interrupt cause value selecting the supervisor external interrupt.
@@ -262,14 +266,14 @@ pub(crate) const PLIC_SUPERVISOR_EXTERNAL_CAUSE: u32 = 9;
 pub(crate) const PLIC_SOURCE_ID_MAX: usize = ax_riscv_plic::SOURCE_COUNT - 1;
 
 /// Number of context register blocks in the PLIC layout.
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(test)]
 use ax_riscv_plic::CONTEXT_COUNT as PLIC_CONTEXT_COUNT;
+#[cfg(any(test, target_arch = "riscv64"))]
+pub(crate) use ax_riscv_plic::{PlicContextId, SourceCount as PlicSourceCount};
 
 #[cfg(any(test, target_arch = "riscv64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlicTopologyError {
-    /// `riscv,ndev` is zero or exceeds the represented layout.
-    InvalidSourceCount { declared: usize },
     /// A pair ordinal does not fit the context register layout.
     ContextOutOfRange { pair: usize },
     /// The pair references a phandle that does not exist in the FDT.
@@ -290,9 +294,6 @@ pub(crate) enum PlicTopologyError {
 impl core::fmt::Display for PlicTopologyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::InvalidSourceCount { declared } => {
-                write!(f, "invalid riscv,ndev value {declared}")
-            }
             Self::ContextOutOfRange { pair } => {
                 write!(f, "context ordinal {pair} exceeds the PLIC layout")
             }
@@ -340,49 +341,6 @@ pub(crate) fn parse_interrupt_pairs(
             (phandle, interrupt)
         })
         .collect())
-}
-
-/// Validated `riscv,ndev` value: the largest implemented source ID.
-#[cfg(any(test, target_arch = "riscv64"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlicSourceCount(usize);
-
-#[cfg(any(test, target_arch = "riscv64"))]
-impl PlicSourceCount {
-    /// Validates the device-tree `riscv,ndev` count.
-    pub(crate) fn new(ndev: u32) -> Result<Self, PlicTopologyError> {
-        let declared = ndev as usize;
-        if declared == 0 || declared > PLIC_SOURCE_ID_MAX {
-            return Err(PlicTopologyError::InvalidSourceCount { declared });
-        }
-        Ok(Self(declared))
-    }
-
-    /// Returns the largest addressable source ID.
-    pub(crate) const fn max_source_id(self) -> usize {
-        self.0
-    }
-}
-
-/// One PLIC hardware context ordinal, validated against the register layout.
-#[cfg(any(test, target_arch = "riscv64"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct PlicContextId(u16);
-
-#[cfg(any(test, target_arch = "riscv64"))]
-impl PlicContextId {
-    /// Converts a zero-based pair ordinal into a hardware context ID.
-    pub(crate) fn new(ordinal: usize) -> Result<Self, PlicTopologyError> {
-        if ordinal >= PLIC_CONTEXT_COUNT {
-            return Err(PlicTopologyError::ContextOutOfRange { pair: ordinal });
-        }
-        Ok(Self(ordinal as u16))
-    }
-
-    /// Returns the zero-based hardware context ordinal.
-    pub(crate) const fn ordinal(self) -> usize {
-        self.0 as usize
-    }
 }
 
 /// Logical-CPU to PLIC-context mapping derived from `interrupts-extended`.
@@ -440,7 +398,8 @@ pub(crate) fn plan_plic_contexts(
     let mut max_bound_context = None;
 
     for (pair, (phandle, interrupt)) in pairs.into_iter().enumerate() {
-        let context = PlicContextId::new(pair)?;
+        let context =
+            PlicContextId::new(pair).map_err(|_| PlicTopologyError::ContextOutOfRange { pair })?;
         let cpu_idx = resolve_cpu(phandle)?;
         if interrupt != PLIC_SUPERVISOR_EXTERNAL_CAUSE {
             continue;
@@ -497,21 +456,35 @@ mod tests {
 
     #[test]
     fn parent_first_cascade_transition_rolls_parent_back_after_local_failure() {
-        let calls = core::cell::RefCell::new(alloc::vec::Vec::new());
+        use core::cell::Cell;
 
-        let result = apply_parent_first_transition(
-            true,
-            |enabled| {
-                calls.borrow_mut().push(("parent", enabled));
-                Ok::<_, u8>(())
-            },
-            |enabled| {
-                calls.borrow_mut().push(("local", enabled));
-                Err(7)
-            },
+        let calls = core::cell::RefCell::new(alloc::vec::Vec::new());
+        let parent_enabled = Cell::new(false);
+        let mut set_parent = |enabled: bool| {
+            calls.borrow_mut().push(("parent", enabled));
+            Ok::<bool, u8>(parent_enabled.replace(enabled))
+        };
+
+        // Disabling an already-disabled parent must not re-enable it when
+        // the child update fails.
+        let result = apply_parent_first_transition(false, &mut set_parent, |enabled| {
+            calls.borrow_mut().push(("local", enabled));
+            Err(7)
+        });
+        assert_eq!(result, Err(CascadeTransitionError::Local(7)));
+        assert!(!parent_enabled.get());
+        assert_eq!(
+            *calls.borrow(),
+            alloc::vec![("parent", false), ("local", false)]
         );
 
+        calls.borrow_mut().clear();
+        let result = apply_parent_first_transition(true, &mut set_parent, |enabled| {
+            calls.borrow_mut().push(("local", enabled));
+            Err(7)
+        });
         assert_eq!(result, Err(CascadeTransitionError::Local(7)));
+        assert!(!parent_enabled.get());
         assert_eq!(
             *calls.borrow(),
             alloc::vec![("parent", true), ("local", true), ("parent", false)]
@@ -524,7 +497,7 @@ mod tests {
 
         let result = apply_parent_first_transition(
             false,
-            |_| Err::<(), _>(3u8),
+            |_| Err::<bool, _>(3u8),
             |_| {
                 local_called.set(true);
                 Ok(())
@@ -544,7 +517,7 @@ mod tests {
             |_| {
                 let call = parent_calls.get();
                 parent_calls.set(call + 1);
-                if call == 0 { Ok(()) } else { Err(9u8) }
+                if call == 0 { Ok(false) } else { Err(9u8) }
             },
             |_| Err(7u8),
         );
@@ -735,6 +708,7 @@ mod tests {
             domain: CPU_LOCAL_IRQ_DOMAIN,
             hwirq: HwIrq(RISCV_S_TIMER_CAUSE as u32),
         };
+        let cpu_local_irq = IrqId::new(CPU_LOCAL_IRQ_DOMAIN, HwIrq(RISCV_S_TIMER_CAUSE as u32));
         let invalid_cpu_local = IrqSource::ControllerLine {
             domain: CPU_LOCAL_IRQ_DOMAIN,
             hwirq: HwIrq(10),
@@ -743,20 +717,40 @@ mod tests {
             domain: IrqDomainId(7),
             hwirq: HwIrq(10),
         };
+        let plic_irq = IrqId::new(IrqDomainId(7), HwIrq(10));
         let other = IrqSource::ControllerLine {
             domain: IrqDomainId(8),
             hwirq: HwIrq(10),
         };
 
-        assert_eq!(riscv_resolve_controller_line(cpu_local, || false), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(invalid_cpu_local, || false),
+            riscv_resolve_controller_line(cpu_local, |_| panic!(
+                "CPU-local lines must not use the external validator"
+            )),
+            Ok(cpu_local_irq)
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(invalid_cpu_local, |_| panic!(
+                "invalid CPU-local lines must not use the external validator"
+            )),
             Err(IrqError::InvalidIrq)
         );
-        assert_eq!(riscv_resolve_controller_line(plic, || true), Ok(()));
         assert_eq!(
-            riscv_resolve_controller_line(other, || false),
+            riscv_resolve_controller_line(plic, |irq| {
+                assert_eq!(irq, plic_irq);
+                Ok(())
+            }),
+            Ok(plic_irq)
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(other, |_| Err(IrqError::InvalidIrq)),
             Err(IrqError::InvalidIrq)
+        );
+        assert_eq!(
+            riscv_resolve_controller_line(IrqSource::AcpiGsi(1), |_| panic!(
+                "firmware sources must not use the external validator"
+            )),
+            Err(IrqError::Unsupported)
         );
     }
 
@@ -821,6 +815,21 @@ mod tests {
     }
 
     #[test]
+    fn plic_context_plan_allows_partial_cpu_coverage() {
+        let plan = plan_plic_contexts([(10, 9)], 2, |_| Ok(Some(0))).unwrap();
+
+        assert_eq!(
+            plan.contexts()
+                .iter()
+                .map(|(cpu, id)| (cpu, id.ordinal()))
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![(0, 0)]
+        );
+        assert_eq!(plan.contexts().get(1), None);
+        assert_eq!(plan.max_bound_context().unwrap().ordinal(), 0);
+    }
+
+    #[test]
     fn plic_context_plan_requires_a_supervisor_external_pair() {
         assert_eq!(
             plan_plic_contexts([(10, u32::MAX), (11, 11)], 2, |phandle| {
@@ -841,9 +850,7 @@ mod tests {
         );
         assert_eq!(
             PlicContextId::new(PLIC_CONTEXT_COUNT),
-            Err(PlicTopologyError::ContextOutOfRange {
-                pair: PLIC_CONTEXT_COUNT,
-            })
+            Err(ax_riscv_plic::PlicError::InvalidContext)
         );
     }
 
@@ -851,7 +858,7 @@ mod tests {
     fn plic_source_count_uses_the_largest_addressable_source_id() {
         assert_eq!(
             PlicSourceCount::new(0),
-            Err(PlicTopologyError::InvalidSourceCount { declared: 0 })
+            Err(ax_riscv_plic::PlicError::InvalidSource)
         );
         assert_eq!(PlicSourceCount::new(95).unwrap().max_source_id(), 95);
         assert_eq!(
@@ -862,9 +869,7 @@ mod tests {
         );
         assert_eq!(
             PlicSourceCount::new(PLIC_SOURCE_ID_MAX as u32 + 1),
-            Err(PlicTopologyError::InvalidSourceCount {
-                declared: PLIC_SOURCE_ID_MAX + 1,
-            })
+            Err(ax_riscv_plic::PlicError::InvalidSource)
         );
     }
 }

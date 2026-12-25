@@ -51,9 +51,7 @@ fn discover_host_maintenance_intid() -> BackendResult<u32> {
 }
 
 fn set_enabled(interrupt: &MaintenanceInterrupt, enabled: bool) -> BackendResult {
-    use ax_std::os::arceos::modules::ax_hal::irq;
-
-    irq::set_enable(interrupt.line, enabled).map_err(map_irq_error)
+    ax_plat::irq::set_enable(interrupt.line, enabled).map_err(map_irq_error)
 }
 
 fn map_irq_error(error: ax_std::os::arceos::modules::ax_hal::irq::IrqError) -> BackendError {
@@ -68,6 +66,8 @@ fn map_irq_error(error: ax_std::os::arceos::modules::ax_hal::irq::IrqError) -> B
         | IrqError::Timeout
         | IrqError::NotFound
         | IrqError::InIrqContext
-        | IrqError::Controller => BackendError::InvalidState,
+        | IrqError::Controller
+        | IrqError::StateUnknown
+        | IrqError::Recovery { .. } => BackendError::InvalidState,
     }
 }

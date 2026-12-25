@@ -185,11 +185,18 @@ impl MemIf for MemIfImpl {
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
             let kernel = VirtAddrRange::try_from(source.kernel())
                 .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
-            // Preserve the image leaves from the planned boot table.
-            let boot_image = someboot::mem::boot_layout()
-                .map(|layout| VirtAddrRange::try_from(layout.image.virt_range()))
-                .transpose()
-                .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
+            // Preserve the image leaves from the planned boot table. LoongArch
+            // uses DMWs instead of a published BootLayout, so its kernel-image
+            // window comes from the exact relocated image interval.
+            let boot_image = if let Some(layout) = someboot::mem::boot_layout() {
+                Some(layout.image.virt_range())
+            } else {
+                let range = someboot::mem::kimage_va_range();
+                (!range.is_empty()).then_some(range)
+            }
+            .map(VirtAddrRange::try_from)
+            .transpose()
+            .map_err(|()| VirtualAddressSpaceError::InvalidRange)?;
             VirtualAddressSpaceLayout::try_new_with_boot_image(user, kernel, boot_image)
         })
     }

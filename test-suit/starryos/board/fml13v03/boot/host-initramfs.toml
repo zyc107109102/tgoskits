@@ -1,0 +1,22 @@
+# Shared BusyBox memory root for the FML13V03 board boot test.
+#
+# axbuild builds a temporary archive from the managed riscv64 Alpine rootfs,
+# installs this init script, and appends a temporary kernel symbol archive for
+# each boot. No generated asset is written to a fixed path.
+[busybox]
+init = "init"
+applets = [
+    "sh",
+    "mount",
+    "echo",
+    "cat",
+    "ls",
+    "ps",
+    "sleep",
+    "uname",
+    "dmesg",
+    "grep",
+    "poweroff",
+    "reboot",
+    "mkdir",
+]

@@ -83,7 +83,10 @@ fn verify_runtime_load_biases(architecture: Architecture, temporary_root: &Path)
         .expect("architecture fixture directory must be created");
     let fixture = build_fixture(architecture, &architecture_directory);
     let header = run_output(
-        Command::new("readelf").args(["-hW"]).arg(&fixture),
+        Command::new("readelf")
+            .env("LC_ALL", "C")
+            .args(["-hW"])
+            .arg(&fixture),
         "inspect fixture ELF header",
     );
     assert!(
@@ -96,7 +99,10 @@ fn verify_runtime_load_biases(architecture: Architecture, temporary_root: &Path)
 
     let symbols = read_symbols(&fixture);
     let relocation_output = run_output(
-        Command::new("readelf").args(["-rW"]).arg(&fixture),
+        Command::new("readelf")
+            .env("LC_ALL", "C")
+            .args(["-rW"])
+            .arg(&fixture),
         "inspect fixture relocations",
     );
     let all_relocation_offsets = relocation_offsets(&relocation_output, None);

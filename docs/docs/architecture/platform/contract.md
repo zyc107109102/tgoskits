@@ -46,10 +46,12 @@ pub use ax_plat_macros::secondary_main;
 | `MemIf` | `mem.rs` | `phys_memory_regions`、`phys_to_virt`、`virt_to_phys`、`virtual_address_space` |
 | `TimeIf` | `time.rs` | `current_ticks`、`ticks_to_nanos`、`nanos_to_ticks`、`epochoffset_nanos`、`irq_num`、`set_oneshot_timer` |
 | `PowerIf` | `power.rs` | `system_off`、`system_reset`、`cpu_num`，`smp` 下同步 `cpu_boot(cpu_id, stack_top_paddr)`；动态平台内部可轮询 someboot 的非阻塞启动 handle |
-| `IrqIf` | `irq.rs` | `set_enable`、`set_affinity`、`handle`、`send_ipi`、`ipi_irq`、`resolve_source`、`resolve_percpu` |
+| `IrqIf` | `irq.rs` | `set_enable`、`set_affinity`、`line_state`、`reachable_cpus`、`handle`、`send_ipi`、`ipi_irq`、`resolve_source`、`resolve_percpu` |
 | `LoongArchHvIrqIf` | `irq/loongarch64_hv.rs` | 虚拟中断注入 / guest IRQ 路由（仅 LoongArch hypervisor） |
 
-`IrqIf` 是体量最大的模块（`irq.rs` 约 470 行），它把 `irq_framework` 的整套 API 都 re-export，并维护一个静态的 `Registry<PlatIrqOps>`（`ax_lazyinit::OnceLock` 包裹）。`PlatIrqOps` 是 `IrqOps` 的实现，桥接到平台层 `current_cpu`、`cpu_online`、`in_irq_context`、`local_irq_save`/`restore`、`run_on_cpu_sync`、`set_enabled`、`set_affinity` 等运行时事实。
+`IrqIf` 是体量最大的模块（`irq.rs` 约 700 行），它重新导出 `irq_framework` 的类型（包括 `IrqPlacement`、`IrqLineState`）并维护一个静态的 `Registry<PlatIrqOps>`（`ax_lazyinit::OnceLock` 包裹）。`PlatIrqOps` 是 `IrqOps` 的实现，桥接到平台层 `current_cpu`、`cpu_online`、`in_irq_context`、`local_irq_save`/`restore`、`run_on_cpu_sync`、`reachable_cpus`、`line_state`、`set_enabled`、`set_affinity` 等运行时事实。
+
+`IrqIf::set_affinity` 是平台底层的硬件目标写入原语，只供平台适配和受控宿主租约使用；设备注册通过 `IrqRequest::placement(IrqPlacement)` 声明策略，已有注册句柄的受控迁移使用 `Registry::set_affinity`，在 `ax-hal` 上暴露为 handle 形式（`ax_hal::irq::set_affinity(handle, IrqPlacement)`）。`ax_hal::irq::reachable_cpus` 读取平台只读可达集合，无法证明时返回 `Unsupported`。
 
 ### IRQ domain 常量
 

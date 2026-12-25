@@ -1,7 +1,7 @@
 use ax_lazyinit::OnceLock;
 use loongarch_intc_driver::{
     CpuIrqLine, LIO_PARENT_COUNT, LIO_PARENT_FIRST_CPU_LINE, LioInput, LioIntcConfig,
-    LioIntcCpuInterface, LioIntcParts,
+    LioIntcController, LioIntcCpuInterface, LioIntcParts,
 };
 use rdrive::{
     DeviceId, PlatformDevice, module_driver,
@@ -81,6 +81,22 @@ pub fn complete_irq(irq: crate::irq::IrqId) {
 
 fn runtime() -> Option<&'static LioRuntime> {
     RUNTIME.get()
+}
+
+pub(super) fn domain() -> Option<crate::irq::IrqDomainId> {
+    runtime().map(|runtime| runtime.domain)
+}
+
+pub fn line_enabled(irq: crate::irq::IrqId) -> Result<bool, rdif_intc::IrqError> {
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        let controller = intc
+            .typed_ref::<LioIntcController>()
+            .ok_or(rdif_intc::IrqError::Unsupported)?;
+        let input =
+            LioInput::new(irq.hwirq.0 as usize).map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        Ok(controller.is_enabled(input))
+    })
 }
 
 pub fn resolve_acpi_route(

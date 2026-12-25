@@ -1205,6 +1205,7 @@ version = "0.8.4"
 dependencies = [
  "ax-alloc",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1321,6 +1322,7 @@ dependencies = [
 name = "ax-riscv-plic"
 version = "0.4.9"
 dependencies = [
+ "spin",
  "tock-registers 0.10.1",
 ]
 
@@ -1662,7 +1664,6 @@ dependencies = [
  "ax-percpu",
  "ax-plat",
  "ax-riscv-plic",
- "ax-sync",
  "axklib",
  "cpu-local",
  "heapless",

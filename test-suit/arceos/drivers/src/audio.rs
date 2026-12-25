@@ -105,7 +105,7 @@ impl AudioRig {
             .share_mode(ax_hal::irq::ShareMode::Shared)
             .scope(ax_hal::irq::IrqScope::Global)
             .execution(ax_hal::irq::IrqExecution::NonReentrant)
-            .affinity(ax_hal::irq::IrqAffinity::Any);
+            .placement(ax_hal::irq::IrqPlacement::Default);
             let handle = ax_hal::irq::request_irq(irq, request).expect("register shared audio IRQ");
             rig.irq_handles.push(handle);
             rig.irqs.push(RegisteredIrq {

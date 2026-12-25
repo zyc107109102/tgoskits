@@ -96,6 +96,7 @@ axhvc = { workspace = true }
 axdevice = { workspace = true }
 axdevice_base = { workspace = true }
 ax-sync = { workspace = true, features = ["sleep"] }
+ax-plat = { workspace = true }
 axvirtio-blk = { workspace = true }
 axvirtio-common = { workspace = true }
 axvirtio-net = { workspace = true }
@@ -113,14 +114,12 @@ x86_vlapic = { workspace = true }
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 riscv = { workspace = true, features = ["s-mode"] }
 ax-cpu = { workspace = true, features = ["virtualization"] }
-ax-plat = { workspace = true }
 riscv-decode = "0.2.3"
 rustsbi = { version = "0.4.0", features = ["forward"] }
 sbi-rt = { workspace = true, features = ["integer-impls"] }
 sbi-spec = { version = "0.0.9", features = ["legacy"] }
 riscv_vplic = { workspace = true }
 [target.'cfg(target_arch = "loongarch64")'.dependencies]
-ax-plat = { workspace = true }
 ax-cpu = { workspace = true, features = ["virtualization"] }
 tock-registers.workspace = true
 [target.'cfg(target_arch = "aarch64")'.dependencies]
@@ -142,6 +141,7 @@ rdif-clk.workspace = true
 acpi_tables.workspace = true
 
 [dev-dependencies]
+ax-plat = { workspace = true, features = ["host-test"] }
 trait-ffi.workspace = true
 acpi_tables.workspace = true
 rdif-clk = { path = "../../drivers/interface/rdif-clk" }

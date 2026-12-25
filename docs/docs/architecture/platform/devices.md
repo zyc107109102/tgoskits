@@ -103,9 +103,9 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 1. 从控制器 probe 时保存的 `IrqDomainId`（或 `IrqSource::ControllerLine`/固件路由解析结果）取得 domain，不按 kind 假设唯一实例。
 2. `IrqId::new(domain_id, HwIrq(hwirq))` 构造全局 IRQ 标识。
-3. `ax_plat::irq::request_irq(irq, handler, ...)` 注册处理函数。
+3. `ax_plat::irq::request_irq(irq, IrqRequest)` 注册处理函数，并以 `IrqRequest::placement(IrqPlacement)` 声明选核策略。
 
-`intc_by_domain(domain)` 反向解析出 driver 实例，并在锁内核对 `Intc::domain()`；`set_controller_irq_enabled` 等控制操作使用同一校验。
+`intc_by_domain(domain)` 反向解析出 driver 实例，并在同一设备锁内核对 `Intc::domain()` 和本地 IRQ 编号；`set_controller_irq_enabled`、`set_controller_irq_affinity`、`validate_controller_irq` 等控制操作使用同一校验。物理 IRQ 到叶子 IRQ 的路由由控制器域内受控的 `bind_irq_route` 维护：启动路由在拓扑定稿时冻结；运行时路由只在掩码或未编程边界登记，移除时先屏蔽并排空在途分发。硬中断只用已发布的稳定路由解析逻辑 `IrqId`，不查询控制面注册表。
 
 ## 与 rdrive/rdif 的关系
 
@@ -115,7 +115,7 @@ somehal 的架构后端通过 `rdrive::module_driver!` 注册一系列内置 dri
 
 - **MMIO**：driver core 通过 `mmio_api::ioremap` 申请映射；`somehal::init(kernel)` 已把 `KernelOp` 注册到 `mmio_api`，ioremap 会回流到内核地址空间管理器（`axplat-dyn` 中是 `axklib::mmio::op()`）。
 - **DMA**：通过 `dma-api` 跨边界，不与 driver core 耦合。
-- **IRQ**：通过 `rdif-intc` 表达 controller 能力；`somehal` 把硬件 IRQ 翻译成 `ax_plat::irq::IrqId` 后交给上层。`Interface::validate_irq` 只做本地范围校验，`Intc::set_enabled` / `set_affinity` 先核对 `IrqId::domain`；只能在架构 glue 中编码目标的后端返回 `Unsupported`，由平台适配层完成路由。
+- **IRQ**：通过 `rdif-intc` 表达 controller 能力；`somehal` 把硬件 IRQ 翻译成 `ax_plat::irq::IrqId` 后交给上层。`Interface::validate_irq` 只做本地范围校验，`Intc::set_enabled` / `set_affinity` / `line_state` / `reachable_cpus` 先核对 `IrqId::domain`；`line_state` 和 `reachable_cpus` 必须只读，不能编程控制器，无法证明目标集合时返回 `Unsupported`。只能在架构 glue 中编码目标的后端在驱动中保留 `Unsupported`，由平台适配层完成控制面路由。设备注册和迁移经 IRQ Registry 使用 `IrqPlacement` 与注册句柄，不能直接调用底层目标 setter。
 - **Firmware metadata**：FDT 节点指针、ACPI 资源描述应停留在 probe boundary，不进入 driver 内部数据结构。
 
 更完整的驱动路径见 [驱动框架](../driver/overview.md)。

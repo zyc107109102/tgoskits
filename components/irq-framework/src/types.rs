@@ -167,6 +167,28 @@ impl CpuMask {
     pub fn iter(self) -> CpuMaskIter {
         CpuMaskIter { bits: self.bits }
     }
+
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self {
+            bits: self.bits | other.bits,
+        }
+    }
+
+    pub(crate) const fn intersect(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & other.bits,
+        }
+    }
+
+    pub(crate) const fn difference(self, other: Self) -> Self {
+        Self {
+            bits: self.bits & !other.bits,
+        }
+    }
+
+    pub(crate) fn first(self) -> Option<CpuId> {
+        self.iter().next()
+    }
 }
 
 /// Iterator over [`CpuMask`].
@@ -206,6 +228,26 @@ pub enum IrqAffinity {
     Any,
     /// Route the line to one fixed logical CPU.
     Fixed(CpuId),
+}
+
+/// CPU placement policy requested for an IRQ registration or migration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IrqPlacement {
+    /// Follow the platform default route and housekeeping constraints.
+    Default,
+    /// The line must be routed to this exact CPU.
+    Fixed(CpuId),
+    /// Prefer this CPU, falling back to another legal single target.
+    Prefer(CpuId),
+}
+
+/// Consistent hardware snapshot of one global IRQ line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IrqLineState {
+    /// Currently programmed hardware affinity.
+    pub affinity: IrqAffinity,
+    /// Whether the global line is currently enabled.
+    pub enabled: bool,
 }
 
 /// Execution contract for an IRQ action.
@@ -307,6 +349,73 @@ pub enum IrqError {
     /// The platform controller reported an error.
     #[error("interrupt controller failed")]
     Controller,
+    /// The controller state is unknown after a failed delivery mask.
+    #[error("hardware IRQ state is unknown")]
+    StateUnknown,
+    /// The original operation failed and restoring hardware state also failed.
+    #[error("IRQ operation failed with {source:?} and rollback failed with {rollback:?}")]
+    Recovery {
+        /// Failure reported by the original operation.
+        source: IrqErrorKind,
+        /// Failure reported while restoring hardware or metadata state.
+        rollback: IrqErrorKind,
+    },
+}
+
+/// Non-recursive error classification stored in recovery failures and faults.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum IrqErrorKind {
+    /// Invalid IRQ number.
+    #[error("invalid IRQ number")]
+    InvalidIrq,
+    /// Invalid CPU id.
+    #[error("invalid CPU id")]
+    InvalidCpu,
+    /// Target CPU is offline.
+    #[error("target CPU is offline")]
+    CpuOffline,
+    /// IRQ operation timed out.
+    #[error("IRQ operation timed out")]
+    Timeout,
+    /// IRQ line is busy.
+    #[error("IRQ line is busy")]
+    Busy,
+    /// IRQ allocation failed.
+    #[error("IRQ allocation failed")]
+    NoMemory,
+    /// IRQ descriptor or action was not found.
+    #[error("IRQ descriptor or action was not found")]
+    NotFound,
+    /// Operation is not legal from IRQ context.
+    #[error("operation is not legal from IRQ context")]
+    InIrqContext,
+    /// IRQ operation is not supported.
+    #[error("IRQ operation is not supported")]
+    Unsupported,
+    /// Interrupt controller failed.
+    #[error("interrupt controller failed")]
+    Controller,
+    /// Hardware IRQ state is unknown.
+    #[error("hardware IRQ state is unknown")]
+    StateUnknown,
+}
+
+impl From<IrqError> for IrqErrorKind {
+    fn from(error: IrqError) -> Self {
+        match error {
+            IrqError::InvalidIrq => Self::InvalidIrq,
+            IrqError::InvalidCpu => Self::InvalidCpu,
+            IrqError::CpuOffline => Self::CpuOffline,
+            IrqError::Timeout => Self::Timeout,
+            IrqError::Busy => Self::Busy,
+            IrqError::NoMemory => Self::NoMemory,
+            IrqError::NotFound => Self::NotFound,
+            IrqError::InIrqContext => Self::InIrqContext,
+            IrqError::Unsupported => Self::Unsupported,
+            IrqError::Controller | IrqError::Recovery { .. } => Self::Controller,
+            IrqError::StateUnknown => Self::StateUnknown,
+        }
+    }
 }
 
 /// Context passed to IRQ handlers.
@@ -369,11 +478,31 @@ pub trait IrqOps {
     ) -> Result<(), IrqError>;
 
     /// Routes a global IRQ line to the requested CPU affinity.
+    ///
+    /// A controller that refuses a transition without writing hardware may
+    /// return [`IrqError::Unsupported`]; callers must verify through
+    /// [`IrqOps::line_state`] that the observable state stayed unchanged.
     fn set_affinity(&self, _irq: IrqId, _affinity: IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
 
+    /// Returns the CPUs that can receive this IRQ without side effects.
+    fn reachable_cpus(&self, _irq: IrqId) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Returns one consistent, read-only snapshot of the global line's routing
+    /// and enable state.
+    fn line_state(&self, _irq: IrqId) -> Result<IrqLineState, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
     /// Enables or disables an IRQ line.
+    ///
+    /// Controllers may reject a transition without writing hardware by
+    /// returning [`IrqError::Unsupported`]. Other errors, and `Unsupported`
+    /// when [`IrqOps::line_state`] cannot confirm an unchanged state, leave
+    /// the hardware state unknown.
     fn set_enabled(&self, irq: IrqId, cpu: Option<CpuId>, enabled: bool) -> Result<(), IrqError>;
 
     /// Returns whether the IRQ line is enabled.
@@ -398,7 +527,7 @@ pub trait IrqOps {
 pub struct IrqRequest {
     pub(crate) handler: Option<IrqHandler>,
     pub(crate) scope: IrqScope,
-    pub(crate) affinity: IrqAffinity,
+    pub(crate) placement: IrqPlacement,
     pub(crate) execution: IrqExecution,
     pub(crate) hard_handler: bool,
     pub(crate) share_mode: ShareMode,
@@ -411,7 +540,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::NonReentrant(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::NonReentrant,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -426,7 +555,7 @@ impl IrqRequest {
         Self {
             handler: Some(IrqHandler::Concurrent(Box::new(handler))),
             scope: IrqScope::Global,
-            affinity: IrqAffinity::Any,
+            placement: IrqPlacement::Default,
             execution: IrqExecution::Concurrent,
             hard_handler: false,
             share_mode: ShareMode::Exclusive,
@@ -444,9 +573,9 @@ impl IrqRequest {
         self
     }
 
-    /// Sets the IRQ affinity.
-    pub fn affinity(mut self, affinity: IrqAffinity) -> Self {
-        self.affinity = affinity;
+    /// Sets the CPU placement policy.
+    pub fn placement(mut self, placement: IrqPlacement) -> Self {
+        self.placement = placement;
         self
     }
 

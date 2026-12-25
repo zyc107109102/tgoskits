@@ -1,5 +1,7 @@
 use ax_lazyinit::OnceLock;
-use loongarch_intc_driver::{EioVector, PchInput, PchPicConfig, PchPicCpuInterface, PchPicParts};
+use loongarch_intc_driver::{
+    EioVector, PchInput, PchPicConfig, PchPicController, PchPicCpuInterface, PchPicParts,
+};
 use rdif_intc::AcpiGsiController;
 use rdrive::{
     PlatformDevice, module_driver,
@@ -76,9 +78,34 @@ pub fn set_irq_enabled(irq: crate::irq::IrqId, enabled: bool) -> Result<(), rdif
                 "failed to roll back EIOINTC vector {vector:?} after PCH-PIC error {local:?}: \
                  {rollback:?}"
             );
-            Err(rdif_intc::IrqError::Controller)
+            Err(rdif_intc::IrqError::Recovery {
+                source: local.into(),
+                rollback: rollback.into(),
+            })
         }
     }
+}
+
+pub fn line_enabled(irq: crate::irq::IrqId) -> Result<bool, rdif_intc::IrqError> {
+    let (vector, local_enabled) = crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        let controller = intc
+            .typed_ref::<PchPicController>()
+            .ok_or(rdif_intc::IrqError::Unsupported)?;
+        let input =
+            PchInput::new(irq.hwirq.0 as usize).map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        let vector = controller
+            .external_vector_for_input(input)
+            .map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        let local_enabled = controller
+            .is_enabled(input)
+            .map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        Ok((vector, local_enabled))
+    })?;
+    if !local_enabled {
+        return Ok(false);
+    }
+    super::eiointc::vector_enabled(vector)
 }
 
 pub fn resolve_acpi_route(
@@ -117,15 +144,22 @@ fn runtime() -> Option<&'static PchRuntime> {
     RUNTIME.get()
 }
 
+pub(super) fn domain() -> Option<crate::irq::IrqDomainId> {
+    runtime().map(|runtime| runtime.domain)
+}
+
 fn external_vector_for_irq(irq: crate::irq::IrqId) -> Result<EioVector, rdif_intc::IrqError> {
-    let intc = crate::irq::intc_by_domain(irq.domain)?;
-    let intc = intc.try_lock().map_err(|_| rdif_intc::IrqError::Busy)?;
-    let intc = intc
-        .downcast::<loongarch_intc_driver::PchPicController>()
-        .map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
-    let input = PchInput::new(irq.hwirq.0 as usize).map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
-    intc.external_vector_for_input(input)
-        .map_err(|_| rdif_intc::IrqError::InvalidIrq)
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        let controller = intc
+            .typed_ref::<PchPicController>()
+            .ok_or(rdif_intc::IrqError::Unsupported)?;
+        let input =
+            PchInput::new(irq.hwirq.0 as usize).map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        controller
+            .external_vector_for_input(input)
+            .map_err(|_| rdif_intc::IrqError::InvalidIrq)
+    })
 }
 
 fn probe_pch_pic_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {

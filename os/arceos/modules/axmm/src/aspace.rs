@@ -365,6 +365,11 @@ impl AddrSpace {
         &mut self.pt
     }
 
+    /// Borrows the page table for read-only takeover validation.
+    pub(crate) const fn page_table(&self) -> &PageTable {
+        &self.pt
+    }
+
     /// Returns the root physical address of the inner page table.
     pub(crate) const fn page_table_root(&self) -> PhysAddr {
         self.pt.root_paddr()

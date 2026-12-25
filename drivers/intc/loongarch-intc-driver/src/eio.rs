@@ -171,6 +171,21 @@ impl<A: IocsrAccess> EioIntcController<A> {
         Ok(())
     }
 
+    /// Reads whether `vector` is currently enabled in the EIOINTC register.
+    ///
+    /// The query only reads the enable register and never writes hardware
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IntcError::OutsideConfiguredRange`] when `vector` belongs to
+    /// the EIO family but not this controller instance.
+    pub fn is_enabled(&self, vector: EioVector) -> Result<bool, IntcError> {
+        self.check_vector(vector)?;
+        let (offset, bit) = eio_register_bit(vector);
+        Ok(self.access.read_u64(REG_ENABLE + offset) & bit != 0)
+    }
+
     fn initialize(&self) {
         let misc = self.access.read_u64(IOCSR_MISC_FUNC);
         self.access

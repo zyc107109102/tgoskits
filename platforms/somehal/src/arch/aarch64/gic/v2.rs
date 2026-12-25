@@ -2,7 +2,7 @@ use alloc::format;
 
 use aarch64_cpu::asm::barrier;
 use arm_gic_driver::{checked_intid, v2::*};
-use irq_framework::IrqId;
+use irq_framework::{CpuId, CpuMask, IrqId, IrqLineState};
 use kernutil::StaticCell;
 use rdrive::{
     PlatformDevice, module_driver,
@@ -264,6 +264,65 @@ pub fn irq_set_trigger(irq: IrqId, trigger: Trigger) -> Result<(), crate::irq::I
     )
 }
 
+pub fn irq_line_state(irq: IrqId) -> Result<IrqLineState, crate::irq::IrqError> {
+    if irq.hwirq.0 < 32 {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+        let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        let enabled = gic.is_irq_enable(intid);
+        let affinity = affinity_from_target(gic.get_target_cpu(intid))?;
+        Ok::<IrqLineState, crate::irq::IrqError>(IrqLineState { affinity, enabled })
+    })?
+}
+
+pub fn irq_reachable_cpus(irq: IrqId) -> Result<CpuMask, crate::irq::IrqError> {
+    if irq.hwirq.0 < 32 {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
+        checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
+        Ok::<(), crate::irq::IrqError>(())
+    })??;
+    let cpu_count = someboot::smp::cpu_count();
+    if cpu_count == 0 || cpu_count > u128::BITS as usize {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    let mut mask = CpuMask::empty();
+    for cpu in 0..cpu_count {
+        if cpu_target(cpu).is_some() {
+            mask.insert(CpuId(cpu));
+        }
+    }
+    if mask.is_empty() {
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    Ok(mask)
+}
+
+fn affinity_from_target(
+    target: TargetList,
+) -> Result<crate::irq::IrqAffinity, crate::irq::IrqError> {
+    let raw = target.as_u8();
+    if raw == 0 {
+        for cpu in 0..someboot::smp::cpu_count() {
+            if cpu_target(cpu) == Some(CpuInterfaceTarget::ImplicitUniprocessor) {
+                return Ok(crate::irq::IrqAffinity::Fixed(CpuId(cpu)));
+            }
+        }
+        return Err(crate::irq::IrqError::Unsupported);
+    }
+    let wanted = TargetList::from_one_hot(raw)
+        .map(CpuInterfaceTarget::Explicit)
+        .ok_or(crate::irq::IrqError::Unsupported)?;
+    for cpu in 0..someboot::smp::cpu_count() {
+        if cpu_target(cpu) == Some(wanted) {
+            return Ok(crate::irq::IrqAffinity::Fixed(CpuId(cpu)));
+        }
+    }
+    Err(crate::irq::IrqError::Unsupported)
+}
+
 pub fn irq_set_affinity(
     irq: IrqId,
     affinity: crate::irq::IrqAffinity,
@@ -271,10 +330,11 @@ pub fn irq_set_affinity(
     if irq.hwirq.0 < 32 {
         return Err(crate::irq::IrqError::Unsupported);
     }
-    let crate::irq::IrqAffinity::Fixed(cpu) = affinity else {
-        return Ok(());
+    let cpu = match affinity {
+        crate::irq::IrqAffinity::Fixed(cpu) => cpu,
+        crate::irq::IrqAffinity::Any => return Err(crate::irq::IrqError::Unsupported),
     };
-    let target_cpu = cpu_target(cpu.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
+    let target_cpu = cpu_target(cpu.0).ok_or(crate::irq::IrqError::InvalidCpu)?;
     super::with_gic_domain::<Gic, _>(irq.domain, |gic| {
         let intid = checked_runtime_intid(irq.hwirq.0, gic.max_intid())?;
         gic.route_interrupt_to_cpu(intid, target_cpu);

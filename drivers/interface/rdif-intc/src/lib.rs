@@ -7,7 +7,9 @@ extern crate alloc;
 use alloc::boxed::Box;
 use core::ops::{Deref, DerefMut};
 
-pub use irq_framework::{CpuId, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId};
+pub use irq_framework::{
+    CpuId, CpuMask, HwIrq, IrqAffinity, IrqDomainId, IrqError, IrqId, IrqLineState,
+};
 pub use rdif_base::{
     DriverGeneric, KError, io,
     irq::{AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, IrqConfig, Trigger},
@@ -135,6 +137,26 @@ pub trait Interface: DriverGeneric {
     fn set_affinity(&mut self, _hwirq: HwIrq, _affinity: IrqAffinity) -> Result<(), IrqError> {
         Err(IrqError::Unsupported)
     }
+
+    /// Reads the controller-owned target and enable state for `hwirq`.
+    ///
+    /// Implementations must answer from the authoritative software or
+    /// hardware state without modifying registers. The platform serializes
+    /// this call with the controller lock so the returned pair is one atomic
+    /// snapshot for rollback. Backends whose target encoding depends on
+    /// platform CPU identity tables keep the default `Unsupported` answer.
+    fn line_state(&self, _hwirq: HwIrq) -> Result<IrqLineState, IrqError> {
+        Err(IrqError::Unsupported)
+    }
+
+    /// Returns the logical CPUs this controller can route `hwirq` to.
+    ///
+    /// The query is read-only and must not program the controller. Returning
+    /// `Unsupported` means the backend cannot prove a target mask; callers
+    /// must not substitute an all-CPU mask.
+    fn reachable_cpus(&self, _hwirq: HwIrq) -> Result<CpuMask, IrqError> {
+        Err(IrqError::Unsupported)
+    }
 }
 
 /// Type-erased interrupt controller bound to one IRQ domain.
@@ -229,6 +251,18 @@ impl Intc {
     pub fn set_affinity(&mut self, irq: IrqId, affinity: IrqAffinity) -> Result<(), IrqError> {
         self.validate_irq(irq)?;
         self.inner.set_affinity(irq.hwirq, affinity)
+    }
+
+    /// Reads the controller-owned target and enable state for `irq`.
+    pub fn line_state(&self, irq: IrqId) -> Result<IrqLineState, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.line_state(irq.hwirq)
+    }
+
+    /// Returns the logical CPUs this controller can route `irq` to.
+    pub fn reachable_cpus(&self, irq: IrqId) -> Result<CpuMask, IrqError> {
+        self.validate_irq(irq)?;
+        self.inner.reachable_cpus(irq.hwirq)
     }
 
     /// Borrows the wrapped controller as `T` when its concrete type is `T`.

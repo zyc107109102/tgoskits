@@ -1,6 +1,6 @@
 use ax_lazyinit::OnceLock;
 use loongarch_intc_driver::{
-    EioIntcConfig, EioIntcCpuInterface, EioIntcParts, EioVector, NativeIocsr,
+    EioIntcConfig, EioIntcController, EioIntcCpuInterface, EioIntcParts, EioVector, NativeIocsr,
 };
 use rdrive::{
     PlatformDevice, module_driver,
@@ -11,6 +11,7 @@ use rdrive::{
 const EIOINTC_CPU_IRQ: usize = 3;
 const EIOINTC_VECTOR_COUNT: usize = 256;
 
+type Controller = EioIntcController<NativeIocsr>;
 type CpuInterface = EioIntcCpuInterface<NativeIocsr>;
 
 struct EioRuntime {
@@ -40,12 +41,46 @@ module_driver!(
     ],
 );
 
-pub fn set_vector_enabled(vector: EioVector, enabled: bool) -> Result<(), rdif_intc::IrqError> {
+pub fn set_vector_enabled(vector: EioVector, enabled: bool) -> Result<bool, rdif_intc::IrqError> {
     let runtime = runtime().ok_or(rdif_intc::IrqError::Controller)?;
-    crate::irq::set_controller_irq_enabled(
-        crate::irq::IrqId::new(runtime.domain, crate::irq::HwIrq(vector.raw() as u32)),
-        enabled,
-    )
+    let irq = crate::irq::IrqId::new(runtime.domain, crate::irq::HwIrq(vector.raw() as u32));
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        let controller = intc
+            .typed_mut::<Controller>()
+            .ok_or(rdif_intc::IrqError::Unsupported)?;
+        let previous = controller
+            .is_enabled(vector)
+            .map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        if previous != enabled {
+            controller
+                .set_enabled(vector, enabled)
+                .map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        }
+        Ok(previous)
+    })
+}
+
+pub fn line_enabled(irq: crate::irq::IrqId) -> Result<bool, rdif_intc::IrqError> {
+    crate::irq::with_intc_by_domain(irq.domain, |intc| {
+        intc.validate_irq(irq)?;
+        let controller = intc
+            .typed_ref::<Controller>()
+            .ok_or(rdif_intc::IrqError::Unsupported)?;
+        let vector =
+            EioVector::new(irq.hwirq.0 as usize).map_err(|_| rdif_intc::IrqError::InvalidIrq)?;
+        controller
+            .is_enabled(vector)
+            .map_err(|_| rdif_intc::IrqError::InvalidIrq)
+    })
+}
+
+pub fn vector_enabled(vector: EioVector) -> Result<bool, rdif_intc::IrqError> {
+    let runtime = runtime().ok_or(rdif_intc::IrqError::Unsupported)?;
+    line_enabled(crate::irq::IrqId::new(
+        runtime.domain,
+        crate::irq::HwIrq(vector.raw() as u32),
+    ))
 }
 
 pub fn claim_irq() -> Option<EioVector> {
@@ -60,6 +95,10 @@ pub fn irq_id(vector: EioVector) -> Option<crate::irq::IrqId> {
 
 fn runtime() -> Option<&'static EioRuntime> {
     RUNTIME.get()
+}
+
+pub(super) fn domain() -> Option<crate::irq::IrqDomainId> {
+    runtime().map(|runtime| runtime.domain)
 }
 
 fn probe_eiointc_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {

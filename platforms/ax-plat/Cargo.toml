@@ -11,6 +11,7 @@ license = "Apache-2.0"
 
 [features]
 smp = []
+host-test = []
 
 [dependencies]
 ax-memory-addr = { workspace = true }

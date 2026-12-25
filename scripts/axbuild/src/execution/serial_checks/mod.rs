@@ -2,8 +2,68 @@
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use ostool::run::ShellCheckStep;
+use regex::Regex;
+use serde::Deserialize;
+
+#[derive(Debug)]
+struct SerialCancelled(&'static str);
+
+impl std::fmt::Display for SerialCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for SerialCancelled {}
+
+/// Reports whether an error chain was caused by caller-requested cancellation.
+pub(crate) fn is_serial_cancelled(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<SerialCancelled>().is_some())
+}
+
+/// One ordered host->guest serial input after a complete documented line.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SerialInputStep {
+    /// Regex matched against one complete output line (implicitly anchored).
+    pub(crate) ready_regex: String,
+    /// Bytes written to the guest serial console.
+    pub(crate) send: String,
+    /// Send the exact bytes with no newline appended.
+    pub(crate) raw: bool,
+    /// Optional per-step timeout in seconds.
+    #[serde(default)]
+    pub(crate) timeout: Option<u64>,
+}
+
+impl SerialInputStep {
+    pub(crate) fn validate(&self, index: usize) -> Result<()> {
+        ensure!(
+            !self.ready_regex.trim().is_empty(),
+            "serial_input_steps[{index}].ready_regex must not be empty"
+        );
+        ensure!(
+            !self.send.is_empty(),
+            "serial_input_steps[{index}].send must not be empty"
+        );
+        ensure!(
+            self.timeout != Some(0),
+            "serial_input_steps[{index}].timeout must be greater than zero"
+        );
+        self.full_line_regex()
+            .with_context(|| format!("serial_input_steps[{index}].ready_regex"))?;
+        Ok(())
+    }
+
+    fn full_line_regex(&self) -> Result<Regex> {
+        Regex::new(&format!("^(?:{})$", self.ready_regex))
+            .with_context(|| format!("invalid ready_regex `{}`", self.ready_regex))
+    }
+}
 
 #[cfg(unix)]
 mod failures;
@@ -302,10 +362,9 @@ mod unix {
                 if let Some(error) = &state.failure {
                     bail!("{error}");
                 }
-                ensure!(
-                    !self.shared.cancelled.load(Ordering::Acquire) && !state.closed,
-                    "serial connection cancelled"
-                );
+                if self.shared.cancelled.load(Ordering::Acquire) || state.closed {
+                    bail!(SerialCancelled("serial connection cancelled"));
+                }
                 if let Some(at) = state.connected_at {
                     return Ok(at);
                 }
@@ -344,6 +403,57 @@ mod unix {
                     .with_context(|| format!("serial shell_check_steps[{index}]"))?;
             }
             self.verdict()
+        }
+
+        pub(crate) fn run_input_steps(
+            &mut self,
+            steps: &[SerialInputStep],
+            deadline: Instant,
+        ) -> Result<()> {
+            ensure!(
+                !steps.is_empty(),
+                "serial input requires at least one configured step"
+            );
+            for (index, step) in steps.iter().enumerate() {
+                step.validate(index)?;
+                let ready = step.full_line_regex()?;
+                let step_deadline = match step.timeout {
+                    Some(seconds) => deadline.min(
+                        Instant::now()
+                            .checked_add(Duration::from_secs(seconds))
+                            .context("serial input deadline overflow")?,
+                    ),
+                    None => deadline,
+                };
+                self.wait(step_deadline, |text| Ok(match_ready_line(text, &ready)))
+                    .with_context(|| format!("serial_input_steps[{index}]"))?;
+                let mut bytes = step.send.as_bytes().to_vec();
+                if !step.raw {
+                    bytes.push(b'\n');
+                }
+                self.write_input(&bytes, step_deadline)
+                    .with_context(|| format!("serial_input_steps[{index}] send"))?;
+            }
+            self.verdict()
+        }
+
+        fn write_input(&mut self, bytes: &[u8], deadline: Instant) -> Result<()> {
+            if self.shared.cancelled.load(Ordering::Acquire) {
+                bail!(SerialCancelled("serial input cancelled"));
+            }
+            ensure!(Instant::now() < deadline, "serial input deadline expired");
+            let mut writer = self.shared.writer.lock().unwrap();
+            let writer = writer
+                .as_mut()
+                .context("QEMU serial writer is not connected")?;
+            writer.set_write_timeout(Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1)),
+            ))?;
+            writer.write_all(bytes)?;
+            writer.flush()?;
+            Ok(())
         }
 
         pub(crate) fn run_cleanup<'a>(
@@ -424,10 +534,9 @@ mod unix {
                     .as_mut()
                     .context("QEMU serial writer is not connected")?;
                 for (index, chunk) in bytes.chunks(64).enumerate() {
-                    ensure!(
-                        !self.shared.cancelled.load(Ordering::Acquire),
-                        "serial check cancelled"
-                    );
+                    if self.shared.cancelled.load(Ordering::Acquire) {
+                        bail!(SerialCancelled("serial check cancelled"));
+                    }
                     ensure!(
                         Instant::now() < deadline,
                         "serial member deadline expired while sending command"
@@ -523,10 +632,9 @@ mod unix {
                 }) {
                     bail!("{error}");
                 }
-                ensure!(
-                    !self.shared.cancelled.load(Ordering::Acquire),
-                    "serial check cancelled"
-                );
+                if self.shared.cancelled.load(Ordering::Acquire) {
+                    bail!(SerialCancelled("serial check cancelled"));
+                }
                 self.check_failures(&state.pending)?;
                 let text = state.visible_before(deadline);
                 if let Some(end) = predicate(text)? {
@@ -546,6 +654,20 @@ mod unix {
                 state = self.shared.changed.wait_timeout(state, wait).unwrap().0;
             }
         }
+    }
+
+    fn match_ready_line(text: &str, regex: &Regex) -> Option<usize> {
+        let mut line_start = 0;
+        while let Some(relative_newline) = text[line_start..].find('\n') {
+            let line_end = line_start + relative_newline;
+            let line = &text[line_start..line_end];
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if regex.is_match(line) {
+                return Some(line_end + 1);
+            }
+            line_start = line_end + 1;
+        }
+        None
     }
 
     fn decode_utf8(bytes: &mut Vec<u8>, last: bool) -> String {
@@ -621,6 +743,13 @@ impl SerialChecks {
     }
     pub(crate) fn run_until(&mut self, _: &[ShellCheckStep], _: std::time::Instant) -> Result<()> {
         anyhow::bail!("bounded serial checks require a Unix serial socket")
+    }
+    pub(crate) fn run_input_steps(
+        &mut self,
+        _: &[SerialInputStep],
+        _: std::time::Instant,
+    ) -> Result<()> {
+        anyhow::bail!("configured serial input requires a Unix serial socket")
     }
     pub(crate) fn run_until_observed(
         &mut self,

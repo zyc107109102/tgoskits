@@ -167,22 +167,26 @@ pub(crate) async fn run_qemu_case(
     if let Some(archive) = &symbol_initramfs {
         qemu.boot.initramfs = Some(archive.path().to_string_lossy().into_owned());
     }
-    let serial_rx = match case.case.feature.as_deref() {
-        Some("serial-rx") => Some(
+    let configured_steps =
+        super::serial_rx::configured_input_steps(&case.case.case.qemu_config_path)?;
+    let serial_rx = if let Some(steps) = configured_steps {
+        Some(
+            super::serial_rx::SerialRxFixture::start(
+                &mut qemu,
+                super::serial_rx::SerialRxMode::Configured(steps),
+            )
+            .await?,
+        )
+    } else if case.case.feature.as_deref() == Some("serial-rx") {
+        Some(
             super::serial_rx::SerialRxFixture::start(
                 &mut qemu,
                 super::serial_rx::SerialRxMode::Pl011LateByte,
             )
             .await?,
-        ),
-        Some("plic0-uart-rx") => Some(
-            super::serial_rx::SerialRxFixture::start(
-                &mut qemu,
-                super::serial_rx::SerialRxMode::SimpleInput,
-            )
-            .await?,
-        ),
-        _ => None,
+        )
+    } else {
+        None
     };
     let result = arceos
         .app
@@ -190,11 +194,19 @@ pub(crate) async fn run_qemu_case(
         .await
         .with_context(|| format!("failed to run ArceOS rust qemu test case `{case_name}`"));
     let udp_result = host_udp_echo.map(HostUdpEchoGuard::finish).transpose();
-    if let Some(fixture) = serial_rx {
-        fixture.finish().await?;
-    }
+    let mut serial_cleanup: anyhow::Result<()> = Ok(());
+    let serial_result = match serial_rx {
+        Some(fixture) if result.is_ok() => fixture.finish().await,
+        Some(fixture) => {
+            serial_cleanup = fixture.cancel().await;
+            Ok(())
+        }
+        None => Ok(()),
+    };
+    let result = combine_qemu_and_cleanup(result, serial_cleanup);
     result?;
     udp_result?;
+    serial_result?;
     if case.verify_pcm_output
         && let Some(recording) = pcm_waveform
     {
@@ -202,6 +214,19 @@ pub(crate) async fn run_qemu_case(
     }
 
     Ok(())
+}
+
+fn combine_qemu_and_cleanup(
+    result: anyhow::Result<()>,
+    cleanup: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(cleanup)) => Err(cleanup).context("serial RX cleanup failed"),
+        (Err(primary), Err(cleanup)) => {
+            Err(primary).context(format!("serial RX cleanup failed: {cleanup:#}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +238,22 @@ mod tests {
 
     fn rust_test_suite_root() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-suit/arceos/rust")
+    }
+
+    #[test]
+    fn qemu_failure_preserves_primary_error_with_serial_cleanup_context() {
+        let error = combine_qemu_and_cleanup(
+            Err(anyhow::anyhow!("qemu runner failed")),
+            Err(anyhow::anyhow!("worker panicked")),
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("qemu runner failed"), "{message}");
+        assert!(message.contains("worker panicked"), "{message}");
+
+        let error = combine_qemu_and_cleanup(Err(anyhow::anyhow!("qemu runner failed")), Ok(()))
+            .unwrap_err();
+        assert_eq!(format!("{error:#}"), "qemu runner failed");
     }
 
     #[tokio::test]

@@ -145,7 +145,13 @@ callback 不排空网络 DMA 队列、不复制包、不执行 smoltcp，也不�
 
 ### 4.1 请求条件
 
-网络 `PinnedNetIrqRegistrar` 接收明确 `owner_cpu` 和可移动 action，HAL 适配使用 `NonReentrant`、`Shared`、`AutoEnable::No` 与固定亲和。builder 确认 worker 固定后注册全部 action，随后整体使能；不支持固定路由时拒绝交付。
+请求用 `irq_framework::IrqPlacement` 声明选核策略：`Default`、`Fixed(cpu)`、`Prefer(cpu)`；硬件实际结果保存在 `Descriptor.global_affinity`（`IrqAffinity`）。`Registry` 结合只读的 `IrqOps::reachable_cpus()`、在线状态和 housekeeping 约束解析目标并写入控制器；无法证明可达时返回 `IrqError::Unsupported`，不能假造全部 CPU。`IrqRequest::placement(IrqPlacement)` 设置该策略；`Registry::effective_affinity(handle)` 查询实际 `IrqAffinity`，不能把请求策略当作硬件结果。
+
+网络 `PinnedNetIrqRegistrar` 接收明确 `owner_cpu` 和可移动 action，HAL 适配使用 `NonReentrant`、`Shared`、`AutoEnable::No` 与 `IrqPlacement::Fixed(owner_cpu)`。builder 确认 worker 固定后注册全部 action，随后整体使能；不支持固定路由时拒绝交付。共享追加不重写整条线路的目标：已有 `Fixed(cpu)` 只接受同一 `Fixed(cpu)`、`Prefer` 或 `Default` 观察者，请求其他固定目标返回 `Busy`；已有 `Any` 只接受 `Default`，需要单目标的注册必须先经受控迁移确定目标。
+
+串口工作任务保持在 `owner_cpu`，但中断请求声明 `IrqPlacement::Prefer(owner_cpu)`：优先在该 CPU 投递，控制器不能到达时由受控解析选择另一合法 CPU；跨核投递继续使用寄存器门、SPSC、mailbox、latch 和 notify，不新增轮询或第二个 worker。普通设备使用 `Default`，Timer/IPI 保留 `PerCpu` 流程并拒绝附加全局选核策略。
+
+受管设备迁移调用 `Registry::set_affinity(handle, policy)`，`ax_hal::irq::set_affinity` 是对应的 handle 形式；迁移校验调用者句柄和其余 `Fixed` 约束，屏蔽线路、等待在途分发、更新路由后恢复原使能状态。`IrqOps::line_state()` 在控制器锁内提供目标与使能快照供回滚；恢复失败返回 `IrqError::Recovery`，无法确认屏蔽结果时报告 `IrqError::StateUnknown` 并保留相关对象。底层 `IrqOps::set_affinity`、`IrqIf::set_affinity` 和 `somehal::irq::irq_set_affinity` 只供平台与受控宿主租约使用，设备代码不得绕过 Registry 直接写控制器目标。
 
 块设备使用自己的 IRQ action 与目标集合，USB 的 `PlatformUsbHost` 提供 `take_binding_irq_handler()`，串口具有独立 IRQ bridge。它们的注册对象和状态不能替换成网络 lease 类型。
 

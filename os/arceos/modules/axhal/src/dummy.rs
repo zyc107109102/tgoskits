@@ -205,6 +205,14 @@ impl IrqIf for DummyIrq {
         Err(ax_plat::irq::IrqError::Unsupported)
     }
 
+    fn line_state(_irq: IrqId) -> Result<ax_plat::irq::IrqLineState, ax_plat::irq::IrqError> {
+        Err(ax_plat::irq::IrqError::Unsupported)
+    }
+
+    fn reachable_cpus(_irq: IrqId) -> Result<ax_plat::irq::CpuMask, ax_plat::irq::IrqError> {
+        Err(ax_plat::irq::IrqError::Unsupported)
+    }
+
     fn handle(_irq: TrapVector, _origin: ax_plat::irq::IrqOrigin) -> Option<IrqId> {
         None
     }

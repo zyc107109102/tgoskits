@@ -166,7 +166,9 @@ fn map_net_irq_error(err: IrqError) -> ax_net::PinnedNetIrqError {
         | IrqError::NotFound
         | IrqError::Timeout
         | IrqError::Controller
-        | IrqError::InIrqContext => ax_net::PinnedNetIrqError::Other,
+        | IrqError::InIrqContext
+        | IrqError::StateUnknown
+        | IrqError::Recovery { .. } => ax_net::PinnedNetIrqError::Other,
     }
 }
 
@@ -189,7 +191,7 @@ impl ax_net::PinnedNetIrqRegistrar for RuntimeNetIrqRegistrar {
         .execution(ax_hal::irq::IrqExecution::NonReentrant)
         .share_mode(ax_hal::irq::ShareMode::Shared)
         .auto_enable(ax_hal::irq::AutoEnable::No)
-        .affinity(ax_hal::irq::IrqAffinity::Fixed(ax_hal::irq::CpuId(
+        .placement(ax_hal::irq::IrqPlacement::Fixed(ax_hal::irq::CpuId(
             owner_cpu,
         )));
         let handle = ax_hal::irq::request_irq(irq, request).map_err(map_net_irq_error)?;
